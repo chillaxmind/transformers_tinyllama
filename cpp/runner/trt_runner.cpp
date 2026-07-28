@@ -124,7 +124,7 @@ public:
         // Causal mask [1,1,S,S_kv=33]: position 0 (placeholder past) masked;
         // query i attends to KV positions 1..i+1 (causal over real tokens).
         const int S_kv = S + 1;
-        std::vector<float> mask(S * S_kv, -1e9f);
+        std::vector<float> mask(S * S_kv, -100.0f);
         for (int i = 0; i < S; ++i)
             for (int j = 1; j <= i + 1 && j < S_kv; ++j) mask[i * S_kv + j] = 0.0f;
         run_forward(ids, pos, mask);
@@ -289,7 +289,7 @@ private:
         std::vector<int32_t> pos(S);
         for (int i = 0; i < S; ++i) pos[i] = i;
         const int S_kv = S + 1;
-        std::vector<float> mask(S * S_kv, -1e9f);
+        std::vector<float> mask(S * S_kv, -100.0f);
         for (int i = 0; i < S; ++i)
             for (int j = 1; j <= i + 1 && j < S_kv; ++j) mask[i * S_kv + j] = 0.0f;
         run_forward(ids, pos, mask);

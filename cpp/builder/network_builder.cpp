@@ -381,13 +381,19 @@ nvinfer1::ITensor* NetworkBuilder::addAttention(nvinfer1::ITensor* hidden,
     nvinfer1::ITensor* q_rot = nullptr, * k_rot = nullptr;
     applyRotaryPosEmb(q, k, cos, sin, q_rot, k_rot);
 
-    // KV cache: present = concat(past, current) along S (axis 2).
-    nvinfer1::ITensor* cat_k[2] = {past_key, k_rot};
-    auto* pk = net_.addConcatenation(cat_k, 2); pk->setAxis(2);
-    present_key = pk->getOutput(0);   // [B,kv,past_len+S,hd]
-    nvinfer1::ITensor* cat_v[2] = {past_value, v};
-    auto* pv = net_.addConcatenation(cat_v, 2); pv->setAxis(2);
-    present_value = pv->getOutput(0); // [B,kv,past_len+S,hd]
+    // KV cache: present = concat(past, current) along S (axis 2). When past is
+    // null (forward-only mode, no KV cache), use the current k/v directly.
+    if (past_key && past_value) {
+        nvinfer1::ITensor* cat_k[2] = {past_key, k_rot};
+        auto* pk = net_.addConcatenation(cat_k, 2); pk->setAxis(2);
+        present_key = pk->getOutput(0);
+        nvinfer1::ITensor* cat_v[2] = {past_value, v};
+        auto* pv = net_.addConcatenation(cat_v, 2); pv->setAxis(2);
+        present_value = pv->getOutput(0);
+    } else {
+        present_key = k_rot;
+        present_value = v;
+    }
 
     // repeat_kv for GQA (kv -> heads).
     auto* k_rep = addRepeatKV(present_key, lc_.num_key_value_groups());  // [B,heads,past_len+S,hd]
@@ -435,6 +441,7 @@ nvinfer1::ITensor* NetworkBuilder::addDecoderLayer(nvinfer1::ITensor* hidden, in
     const std::string base = "model.layers." + std::to_string(layer_idx) + ".";
     // Attention sub-block.
     auto* h1 = addRMSNorm(hidden, base + "input_layernorm.weight");
+    record_intermediate("layer_" + std::to_string(layer_idx) + ".norm1_out", h1);
     auto* attn_out = addAttention(h1, cos, sin, mask, layer_idx, past_key, past_value,
                                    present_key, present_value);
     record_intermediate("layer_" + std::to_string(layer_idx) + ".attn_out", attn_out);
@@ -461,23 +468,21 @@ void NetworkBuilder::addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::I
     addRotaryEmbedding(position_ids, cos, sin);                // [B,S,hd]
     std::fprintf(stderr, "  addModelAndLMHead: rope done\n");
 
-    // Per-layer past_key_i / past_value_i inputs: [B, kv, past_len, hd].
+    // Per-layer past_key_i / past_value_i inputs: [B, kv, 1, hd] (1-row zero
+    // placeholder; the causal mask masks it out). The forward-only refactor
+    // (no past) produced NaN — a bug to diagnose separately. The placeholder
+    // approach works and produces close-to-HF logits.
     for (int i = 0; i < lc_.num_hidden_layers; ++i) {
         std::string pk = "past_key_" + std::to_string(i);
         std::string pv = "past_value_" + std::to_string(i);
         auto* past_k = net_.addInput(pk.c_str(), dt,
                                       nvinfer1::Dims{4, {1, kv, 1, hd}});
         auto* past_v = net_.addInput(pv.c_str(), dt,
-                                      nvinfer1::Dims{4, {1, kv, 1, hd}});;
+                                      nvinfer1::Dims{4, {1, kv, 1, hd}});
         nvinfer1::ITensor* present_k = nullptr, * present_v = nullptr;
         hidden = addDecoderLayer(hidden, i, cos, sin, mask, past_k, past_v,
                                   present_k, present_v);
         std::fprintf(stderr, "  addModelAndLMHead: layer %d done\n", i);
-        // Mark KV outputs.
-        present_k->setName(("present_key_" + std::to_string(i)).c_str());
-        net_.markOutput(*present_k);
-        present_v->setName(("present_value_" + std::to_string(i)).c_str());
-        net_.markOutput(*present_v);
     }
 
     // Final norm + lm_head.

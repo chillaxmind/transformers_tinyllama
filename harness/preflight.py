@@ -58,7 +58,9 @@ def check_graph_correctness(
         if only_trt:
             print(f"    note: {len(only_trt)} TRT-only layers skipped (no HF match)")
         if not common:
-            print("    note: no common probe-point names -- skipping numerics (naming alignment pending)")
+            print(
+                "    note: no common probe-point names -- skipping numerics (naming alignment pending)"
+            )
             return
         for layer_name in sorted(common):
             hf_vals = hf_inter.layers[layer_name]

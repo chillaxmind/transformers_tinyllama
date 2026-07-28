@@ -104,6 +104,7 @@ def main() -> int:
     trt = None
     if args.backend in ("trt", "both"):
         from .backends.trt_cpp import TRTCppBackend
+
         engine_path = str(paths.ENGINES_DIR / "tinyllama_fp16_eager.engine")
         tok_model = str(paths.ENGINES_DIR / "tokenizer.model")
         trt = TRTCppBackend(model, build, engine_path, tok_model, device=0)

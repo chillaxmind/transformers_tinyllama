@@ -49,7 +49,9 @@ class HFBackend:
         # Hook each decoder layer's sub-modules.
         for idx, layer in enumerate(self._model.model.layers):
             # self_attn output -> layer_N.attn_out
-            h = layer.self_attn.register_forward_hook(self._make_hook(f"layer_{idx}.attn_out"))
+            h = layer.self_attn.register_forward_hook(
+                self._make_hook(f"layer_{idx}.attn_out")
+            )
             self._hooks.append(h)
             # mlp output -> layer_N.mlp_out
             h = layer.mlp.register_forward_hook(self._make_hook(f"layer_{idx}.mlp_out"))
@@ -58,8 +60,10 @@ class HFBackend:
             h = layer.register_forward_hook(self._make_hook(f"layer_{idx}.block_out"))
             self._hooks.append(h)
         # final norm -> model.final_norm
-        if hasattr(self._model, 'model') and hasattr(self._model.model, 'norm'):
-            h = self._model.model.norm.register_forward_hook(self._make_hook("model.final_norm"))
+        if hasattr(self._model, "model") and hasattr(self._model.model, "norm"):
+            h = self._model.model.norm.register_forward_hook(
+                self._make_hook("model.final_norm")
+            )
             self._hooks.append(h)
 
     def _make_hook(self, name: str):
