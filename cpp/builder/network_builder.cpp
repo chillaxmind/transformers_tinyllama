@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 #include <stdexcept>
+#include <vector>
 
 namespace tt {
 
@@ -67,7 +68,42 @@ nvinfer1::ITensor* NetworkBuilder::addEmbedding(nvinfer1::ITensor* input_ids) {
 }
 
 nvinfer1::ITensor* NetworkBuilder::addRMSNorm(nvinfer1::ITensor* x, const std::string& weight_name) {
-    throw std::runtime_error("addRMSNorm not yet implemented (task 4.3)");
+    // ## LlamaRMSNorm.forward:
+    //   upcast to fp32; variance = mean(x^2, -1, keepdim);
+    //   x *= rsqrt(variance + eps); cast back; return weight * x.
+    const nvinfer1::DataType in_dt = x->getType();
+
+    // Upcast to float32.
+    auto* x32 = net_.addCast(*x, nvinfer1::DataType::kFLOAT)->getOutput(0);
+
+    // x^2 (elementwise PROD).
+    auto* x2 = addBinary(x32, x32, nvinfer1::ElementWiseOperation::kPROD);
+
+    // variance = mean(x^2, last dim, keep_dims). x32 is [B, S, H] -> axis 2.
+    auto* var = addReduce(x2, nvinfer1::ReduceOperation::kAVG, 1u << 2, true);
+
+    // + eps (fp32 scalar constant broadcastable to [B,S,1]).
+    scalar_pool_.push_back(lc_.rms_norm_eps);
+    nvinfer1::Weights eps_w{nvinfer1::DataType::kFLOAT, &scalar_pool_.back(), 1};
+    auto* eps_c = net_.addConstant(nvinfer1::Dims{3, {1, 1, 1}}, eps_w)->getOutput(0);
+    auto* var_eps = addBinary(var, eps_c, nvinfer1::ElementWiseOperation::kSUM);
+
+    // rsqrt(variance + eps) = recip(sqrt(...)). TRT has no kRSQRT unary.
+    auto* s = addUnary(var_eps, nvinfer1::UnaryOperation::kSQRT);
+    auto* r = addUnary(s, nvinfer1::UnaryOperation::kRECIP);
+
+    // x *= rsqrt(...).
+    auto* normed32 = addBinary(x32, r, nvinfer1::ElementWiseOperation::kPROD);
+
+    // Cast back to input dtype.
+    auto* normed = net_.addCast(*normed32, in_dt)->getOutput(0);
+
+    // weight * normalized. weight is [H]; reshape to [1,1,H] to broadcast.
+    auto* w = addConstantFromWeights(weight_name,
+                                      nvinfer1::Dims{1, {lc_.hidden_size}}, in_dt);
+    auto* w_b = net_.addShuffle(*w);
+    w_b->setReshapeDimensions(nvinfer1::Dims{3, {1, 1, lc_.hidden_size}});
+    return addBinary(normed, w_b->getOutput(0), nvinfer1::ElementWiseOperation::kPROD);
 }
 
 void NetworkBuilder::addRotaryEmbedding(nvinfer1::ITensor* position_ids,
@@ -147,12 +183,12 @@ void NetworkBuilder::build() {
                                       nvinfer1::Dims{4, {-1, lc_.num_hidden_layers, -1, lc_.kv_dim_total()}});
 
     (void)input_ids; (void)position_ids; (void)past_key; (void)past_value;
-    // Task 4.2: embedding (temporary output to verify the gather serializes).
-    // Replaced by the full model+lm_head in task 4.11/4.12.
+    // Task 4.3: RMSNorm the embedding (temporary, verifies the op builds).
     auto* hidden = addEmbedding(input_ids);
+    hidden = addRMSNorm(hidden, "model.layers.0.input_layernorm.weight");
     hidden->setName("hidden");
     net_.markOutput(*hidden);
-    std::printf("NetworkBuilder.build: skeleton + embedding (hidden marked as output)\n");
+    std::printf("NetworkBuilder.build: skeleton + embedding + RMSNorm (hidden marked as output)\n");
 }
 
 }  // namespace tt

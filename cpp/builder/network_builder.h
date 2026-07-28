@@ -86,6 +86,9 @@ private:
     const Weights& weights_;
     const LlamaConfig& lc_;
     const BuildConfig& bc_;
+    // Storage for small scalar constants (eps, scaling) so their addresses
+    // stay valid for the lifetime of network construction.
+    std::vector<float> scalar_pool_;
 };
 
 }  // namespace tt
