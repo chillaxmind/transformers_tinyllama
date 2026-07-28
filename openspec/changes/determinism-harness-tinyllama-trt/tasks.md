@@ -40,7 +40,7 @@
 - [x] 4.7 Implement `repeat_kv` (GQA reshape/repeat for `n_kv < n_q`) per `## repeat_kv`
 - [x] 4.8 Implement attention (QK^T/sqrt(d), causal mask, softmax, @V) per `## eager_attention_forward` — math implemented and verified; full proj→reshape→rotary→KV-cache wiring in 4.10
 - [x] 4.9 Implement SwiGLU MLP (gate, up, silu(gate)*up, down) per `## LlamaMLP.forward`
-- [ ] 4.10 Assemble `LlamaDecoderLayer` (pre-norm residuals, attention, MLP) per `## LlamaDecoderLayer.forward`
+- [x] 4.10 Assemble `LlamaDecoderLayer` (pre-norm residuals, attention, MLP) per `## LlamaDecoderLayer.forward` — verified with static shapes (B=1,S=1,past_len=1); dynamic shapes in 4.11
 - [ ] 4.11 Assemble `LlamaModel` (embed + 22 blocks + final norm) per `## LlamaModel.forward`
 - [ ] 4.12 Assemble `LlamaForCausalLM` (lm_head + logits) per `## LlamaForCausalLM.forward`
 - [ ] 4.13 Implement the `--debug-outputs` flag (mark the pca-manifest probe-point tensors as network outputs)

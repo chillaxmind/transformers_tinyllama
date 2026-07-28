@@ -55,17 +55,19 @@ private:
     nvinfer1::ITensor* addAttentionMath(nvinfer1::ITensor* q, nvinfer1::ITensor* k,
                                          nvinfer1::ITensor* v, nvinfer1::ITensor* mask);
     // 4.8 full attention (proj, reshape, rotary, repeat_kv, KV-cache, math, o_proj)
-    nvinfer1::ITensor* addAttention(nvinfer1::ITensor* q, nvinfer1::ITensor* k,
-                                     nvinfer1::ITensor* v, nvinfer1::ITensor* cos,
-                                     nvinfer1::ITensor* sin, int layer_idx,
+    // Takes the post-norm hidden states; produces o_proj output [B,S,hidden]
+    // and the updated present_key/present_value [B,kv,past_len+S,head_dim].
+    nvinfer1::ITensor* addAttention(nvinfer1::ITensor* hidden,
+                                     nvinfer1::ITensor* cos, nvinfer1::ITensor* sin,
+                                     nvinfer1::ITensor* mask, int layer_idx,
                                      nvinfer1::ITensor* past_key, nvinfer1::ITensor* past_value,
                                      nvinfer1::ITensor*& present_key, nvinfer1::ITensor*& present_value);
     // 4.9 SwiGLU MLP: down(silu(gate(x)) * up(x))
     nvinfer1::ITensor* addMLP(nvinfer1::ITensor* x, int layer_idx);
-    // 4.10 one decoder block
-    nvinfer1::ITensor* addDecoderLayer(nvinfer1::ITensor* x, int layer_idx,
+    // 4.10 one decoder block (residual + attn + residual + mlp)
+    nvinfer1::ITensor* addDecoderLayer(nvinfer1::ITensor* hidden, int layer_idx,
                                         nvinfer1::ITensor* cos, nvinfer1::ITensor* sin,
-                                        nvinfer1::ITensor* position_ids,
+                                        nvinfer1::ITensor* mask,
                                         nvinfer1::ITensor* past_key, nvinfer1::ITensor* past_value,
                                         nvinfer1::ITensor*& present_key, nvinfer1::ITensor*& present_value);
     // 4.11/4.12 model + lm_head

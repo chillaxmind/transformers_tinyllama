@@ -360,13 +360,68 @@ nvinfer1::ITensor* NetworkBuilder::addAttentionMath(nvinfer1::ITensor* q,
     return out->getOutput(0);
 }
 
-nvinfer1::ITensor* NetworkBuilder::addAttention(nvinfer1::ITensor* q, nvinfer1::ITensor* k,
-                                                 nvinfer1::ITensor* v, nvinfer1::ITensor* cos,
-                                                 nvinfer1::ITensor* sin, int layer_idx,
+nvinfer1::ITensor* NetworkBuilder::addAttention(nvinfer1::ITensor* hidden,
+                                                 nvinfer1::ITensor* cos, nvinfer1::ITensor* sin,
+                                                 nvinfer1::ITensor* mask, int layer_idx,
                                                  nvinfer1::ITensor* past_key, nvinfer1::ITensor* past_value,
                                                  nvinfer1::ITensor*& present_key,
                                                  nvinfer1::ITensor*& present_value) {
-    throw std::runtime_error("addAttention not yet implemented (task 4.8)");
+    // ## LlamaAttention.forward:
+    //   q = q_proj(hidden) -> [B,S,heads*hd] -> [B,heads,S,hd]
+    //   k = k_proj(hidden) -> [B,S,kv*hd]  -> [B,kv,S,hd]
+    //   v = v_proj(hidden) -> [B,S,kv*hd]  -> [B,kv,S,hd]
+    //   apply rotary to q, k
+    //   present = concat(past, k_rotated) along S (axis 2); same for v
+    //   repeat_kv(present) for attention math
+    //   attn_math(q, k_rep, v_rep, mask) -> [B,S,heads,hd]
+    //   reshape -> [B,S,hidden]; o_proj
+    const std::string base = "model.layers." + std::to_string(layer_idx) + ".self_attn.";
+    const int heads = lc_.num_attention_heads, kv = lc_.num_key_value_heads, hd = lc_.head_dim;
+
+    auto project = [&](const std::string& wname, int n_heads) {
+        auto* proj = addLinear(hidden, base + wname, n_heads * hd);  // [B,S,n*hd]
+        // reshape [B,S,n*hd] -> [B,S,n,hd] (0 copies B,S; static n,hd)
+        auto* sh = net_.addShuffle(*proj);
+        nvinfer1::Dims rd; rd.nbDims = 4; rd.d[0]=0; rd.d[1]=0; rd.d[2]=n_heads; rd.d[3]=hd;
+        sh->setReshapeDimensions(rd);
+        // transpose [B,S,n,hd] -> [B,n,S,hd]
+        auto* sh2 = net_.addShuffle(*sh->getOutput(0));
+        nvinfer1::Permutation p{0, 2, 1, 3};
+        sh2->setFirstTranspose(p);
+        return sh2->getOutput(0);
+    };
+
+    auto* q = project("q_proj.weight", heads);  // [B,heads,S,hd]
+    auto* k = project("k_proj.weight", kv);      // [B,kv,S,hd]
+    auto* v = project("v_proj.weight", kv);      // [B,kv,S,hd]
+
+    // Apply rotary to q, k.
+    nvinfer1::ITensor* q_rot = nullptr, * k_rot = nullptr;
+    applyRotaryPosEmb(q, k, cos, sin, q_rot, k_rot);
+
+    // KV cache: present = concat(past, current) along S (axis 2).
+    nvinfer1::ITensor* cat_k[2] = {past_key, k_rot};
+    auto* pk = net_.addConcatenation(cat_k, 2); pk->setAxis(2);
+    present_key = pk->getOutput(0);   // [B,kv,past_len+S,hd]
+    nvinfer1::ITensor* cat_v[2] = {past_value, v};
+    auto* pv = net_.addConcatenation(cat_v, 2); pv->setAxis(2);
+    present_value = pv->getOutput(0); // [B,kv,past_len+S,hd]
+
+    // repeat_kv for GQA (kv -> heads).
+    auto* k_rep = addRepeatKV(present_key, lc_.num_key_value_groups());  // [B,heads,past_len+S,hd]
+    auto* v_rep = addRepeatKV(present_value, lc_.num_key_value_groups());
+
+    // Attention math -> [B,S,heads,hd].
+    auto* attn = addAttentionMath(q_rot, k_rep, v_rep, mask);
+
+    // Reshape [B,S,heads,hd] -> [B,S,hidden] (0 copies B,S; -1 infers heads*hd).
+    auto* sh = net_.addShuffle(*attn);
+    nvinfer1::Dims rd; rd.nbDims = 3; rd.d[0]=0; rd.d[1]=0; rd.d[2]=-1;
+    sh->setReshapeDimensions(rd);
+    auto* flat = sh->getOutput(0);  // [B,S,hidden]
+
+    // o_proj.
+    return addLinear(flat, base + "o_proj.weight", lc_.hidden_size);
 }
 
 nvinfer1::ITensor* NetworkBuilder::addMLP(nvinfer1::ITensor* x, int layer_idx) {
@@ -384,13 +439,27 @@ nvinfer1::ITensor* NetworkBuilder::addMLP(nvinfer1::ITensor* x, int layer_idx) {
     return addLinear(prod, base + "down_proj.weight", lc_.hidden_size);               // [B,S,hidden]
 }
 
-nvinfer1::ITensor* NetworkBuilder::addDecoderLayer(nvinfer1::ITensor* x, int layer_idx,
+nvinfer1::ITensor* NetworkBuilder::addDecoderLayer(nvinfer1::ITensor* hidden, int layer_idx,
                                                     nvinfer1::ITensor* cos, nvinfer1::ITensor* sin,
-                                                    nvinfer1::ITensor* position_ids,
+                                                    nvinfer1::ITensor* mask,
                                                     nvinfer1::ITensor* past_key, nvinfer1::ITensor* past_value,
                                                     nvinfer1::ITensor*& present_key,
                                                     nvinfer1::ITensor*& present_value) {
-    throw std::runtime_error("addDecoderLayer not yet implemented (task 4.10)");
+    // ## LlamaDecoderLayer.forward:
+    //   residual = hidden; h = input_layernorm(hidden)
+    //   h = self_attn(h); hidden = residual + h
+    //   residual = hidden; h = post_attention_layernorm(hidden)
+    //   h = mlp(h); return residual + h
+    const std::string base = "model.layers." + std::to_string(layer_idx) + ".";
+    // Attention sub-block.
+    auto* h1 = addRMSNorm(hidden, base + "input_layernorm.weight");
+    auto* attn_out = addAttention(h1, cos, sin, mask, layer_idx, past_key, past_value,
+                                   present_key, present_value);
+    auto* res1 = addBinary(hidden, attn_out, nvinfer1::ElementWiseOperation::kSUM);
+    // MLP sub-block.
+    auto* h2 = addRMSNorm(res1, base + "post_attention_layernorm.weight");
+    auto* mlp_out = addMLP(h2, layer_idx);
+    return addBinary(res1, mlp_out, nvinfer1::ElementWiseOperation::kSUM);
 }
 
 void NetworkBuilder::addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::ITensor* position_ids,
@@ -406,39 +475,37 @@ void NetworkBuilder::addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::I
 void NetworkBuilder::build() {
     nvinfer1::DataType dt = precision_to_trt(bc_.precision);
 
-    // input_ids: [B, S] int32. B and S are dynamic; mark min/opt/max via profile
-    // in a later task. For now, use a fixed shape profile-friendly input.
+    // Task 4.10: wire one decoder block end-to-end (static shapes for the
+    // first wiring test: B=1, S=1, past_len=1). Dynamic shapes land in 4.11.
+    // Inputs:
+    //   input_ids      [B, S]            int32
+    //   position_ids   [B, S]            int32
+    //   attention_mask [B, 1, S, S_kv]   additive (fp32), S_kv = past_len + S
+    //   past_key_0     [B, kv, past_len, hd]
+    //   past_value_0   [B, kv, past_len, hd]
     auto* input_ids = net_.addInput("input_ids", nvinfer1::DataType::kINT32,
-                                     nvinfer1::Dims{2, {-1, -1}});
+                                     nvinfer1::Dims{2, {1, 1}});
     auto* position_ids = net_.addInput("position_ids", nvinfer1::DataType::kINT32,
-                                        nvinfer1::Dims{2, {-1, -1}});
+                                        nvinfer1::Dims{2, {1, 1}});
+    auto* mask = net_.addInput("attention_mask", nvinfer1::DataType::kFLOAT,
+                                nvinfer1::Dims{4, {1, 1, 1, 2}});  // S=1, S_kv=2
+    auto* past_key_0 = net_.addInput("past_key_0", dt,
+                                      nvinfer1::Dims{4, {1, lc_.num_key_value_heads, 1, lc_.head_dim}});
+    auto* past_value_0 = net_.addInput("past_value_0", dt,
+                                        nvinfer1::Dims{4, {1, lc_.num_key_value_heads, 1, lc_.head_dim}});
 
-    // past_key / past_value per layer: [B, past_len, kv_head_dim] (we reshape
-    // per layer inside the graph). Declared as single combined tensors:
-    // [B, L, past_len, kv_head_dim]. past_len is dynamic (0 for prefill).
-    // For the skeleton, declare them so the inputs are visible; the full
-    // per-layer wiring lands in 4.11.
-    auto* past_key = net_.addInput("past_key", dt,
-                                    nvinfer1::Dims{4, {-1, lc_.num_hidden_layers, -1, lc_.kv_dim_total()}});
-    auto* past_value = net_.addInput("past_value", dt,
-                                      nvinfer1::Dims{4, {-1, lc_.num_hidden_layers, -1, lc_.kv_dim_total()}});
+    // embedding + RoPE + one decoder block.
+    auto* hidden = addEmbedding(input_ids);                    // [B,S,hidden]
+    nvinfer1::ITensor* cos = nullptr, * sin = nullptr;
+    addRotaryEmbedding(position_ids, cos, sin);               // [B,S,hd]
+    nvinfer1::ITensor* pk0 = nullptr, * pv0 = nullptr;
+    hidden = addDecoderLayer(hidden, 0, cos, sin, mask,
+                              past_key_0, past_value_0, pk0, pv0);
 
-    (void)input_ids; (void)position_ids; (void)past_key; (void)past_value;
-    // Task 4.8: attention math (temporary: fake q/k/v [1,32,1,64] + mask [1,1,1,1]).
-    auto mk = [&](int n) {
-        static thread_local std::vector<float> pool;
-        for (int i = 0; i < n; ++i) pool.push_back(0.0f);
-        return nvinfer1::Weights{nvinfer1::DataType::kFLOAT, &pool[pool.size() - n], n};
-    };
-    auto* q = net_.addCast(*net_.addConstant(nvinfer1::Dims{4, {1, 32, 1, 64}}, mk(32 * 64))->getOutput(0), dt)->getOutput(0);
-    auto* k = net_.addCast(*net_.addConstant(nvinfer1::Dims{4, {1, 32, 1, 64}}, mk(32 * 64))->getOutput(0), dt)->getOutput(0);
-    auto* v = net_.addCast(*net_.addConstant(nvinfer1::Dims{4, {1, 32, 1, 64}}, mk(32 * 64))->getOutput(0), dt)->getOutput(0);
-    // additive mask [1,1,1,1] zeros (no masking for the static 1-token test).
-    auto* mask = net_.addConstant(nvinfer1::Dims{4, {1, 1, 1, 1}}, mk(1))->getOutput(0);
-    auto* attn = addAttentionMath(q, k, v, mask);
-    attn->setName("attn_out");
-    net_.markOutput(*attn);
-    std::printf("NetworkBuilder.build: skeleton + attention math (attn_out marked as output)\n");
+    hidden->setName("block0_out"); net_.markOutput(*hidden);
+    pk0->setName("present_key_0"); net_.markOutput(*pk0);
+    pv0->setName("present_value_0"); net_.markOutput(*pv0);
+    std::printf("NetworkBuilder.build: one decoder block (block0_out + kv outputs)\n");
 }
 
 }  // namespace tt
