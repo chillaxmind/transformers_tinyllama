@@ -156,13 +156,72 @@ void NetworkBuilder::addRotaryEmbedding(nvinfer1::ITensor* position_ids,
 }
 
 nvinfer1::ITensor* NetworkBuilder::addRotateHalf(nvinfer1::ITensor* x) {
-    throw std::runtime_error("addRotateHalf not yet implemented (task 4.5)");
+    // ## rotate_half: x1 = x[..., :D/2], x2 = x[..., D/2:]; return cat(-x2, x1, -1).
+    // NOTE: TRT slice does not accept -1 for "the rest". For static inputs we
+    // read the dims directly; dynamic inputs (real q with dynamic B/S) need a
+    // shape-tensor size, wired in task 4.8 when the real q path is connected.
+    const int D = lc_.head_dim;
+    const int half = D / 2;
+    const int ndim = x->getDimensions().nbDims;
+    auto dims = x->getDimensions();
+    auto make_dims = [&](const std::vector<int64_t>& v) {
+        nvinfer1::Dims d; d.nbDims = ndim;
+        for (int i = 0; i < ndim; ++i) d.d[i] = v[i];
+        return d;
+    };
+    std::vector<int64_t> zero_start(ndim, 0);
+    std::vector<int64_t> stride_ones(ndim, 1);
+    // x1 = x[..., 0:half]
+    std::vector<int64_t> size1(ndim);
+    for (int i = 0; i < ndim - 1; ++i) size1[i] = dims.d[i];
+    size1[ndim - 1] = half;
+    // x2 = x[..., half:D]
+    std::vector<int64_t> start2(ndim, 0); start2[ndim - 1] = half;
+    std::vector<int64_t> size2(ndim);
+    for (int i = 0; i < ndim - 1; ++i) size2[i] = dims.d[i];
+    size2[ndim - 1] = half;
+    auto* s1 = net_.addSlice(*x, make_dims(zero_start), make_dims(size1), make_dims(stride_ones));
+    auto* s2 = net_.addSlice(*x, make_dims(start2), make_dims(size2), make_dims(stride_ones));
+    // -x2
+    auto* neg_x2 = addUnary(s2->getOutput(0), nvinfer1::UnaryOperation::kNEG);
+    // cat(-x2, x1, axis=last)
+    nvinfer1::ITensor* cat_in[2] = {neg_x2, s1->getOutput(0)};
+    auto* cat = net_.addConcatenation(cat_in, 2);
+    cat->setAxis(ndim - 1);
+    return cat->getOutput(0);
 }
 
 void NetworkBuilder::applyRotaryPosEmb(nvinfer1::ITensor* q, nvinfer1::ITensor* k,
                                         nvinfer1::ITensor* cos, nvinfer1::ITensor* sin,
                                         nvinfer1::ITensor*& q_out, nvinfer1::ITensor*& k_out) {
-    throw std::runtime_error("applyRotaryPosEmb not yet implemented (task 4.5)");
+    // ## apply_rotary_pos_emb:
+    //   unsqueeze cos/sin on dim 1 (heads axis): [B,S,head_dim] -> [B,1,S,head_dim]
+    //   q_embed = q*cos + rotate_half(q)*sin; same for k.
+    // q, k are [B, heads, S, head_dim]; cos/sin are [B, S, head_dim].
+    // Insert a singleton at axis 1 via shuffle (use 0 to copy dynamic dims).
+    auto unsqueeze_heads = [&](nvinfer1::ITensor* t) {
+        // [B, S, head_dim] -> [B, S, head_dim, 1] (append a singleton), then
+        // transpose to [B, 1, S, head_dim]. TRT shuffle 0-placeholder copies
+        // the same-index input dim, so a direct 3D->4D reshape inserting at
+        // axis 1 is impossible; append + transpose is the robust route.
+        auto* sh1 = net_.addShuffle(*t);
+        sh1->setReshapeDimensions(nvinfer1::Dims{4, {0, 0, 0, 1}});  // [B,S,head_dim,1]
+        auto* sh2 = net_.addShuffle(*sh1->getOutput(0));
+        nvinfer1::Permutation perm{0, 3, 1, 2};  // -> [B, 1, S, head_dim]
+        sh2->setFirstTranspose(perm);
+        return sh2->getOutput(0);
+    };
+    auto* cos_b = unsqueeze_heads(cos);
+    auto* sin_b = unsqueeze_heads(sin);
+
+    auto apply = [&](nvinfer1::ITensor* x) {
+        auto* rot = addRotateHalf(x);
+        auto* x_cos = addBinary(x, cos_b, nvinfer1::ElementWiseOperation::kPROD);
+        auto* rot_sin = addBinary(rot, sin_b, nvinfer1::ElementWiseOperation::kPROD);
+        return addBinary(x_cos, rot_sin, nvinfer1::ElementWiseOperation::kSUM);
+    };
+    q_out = apply(q);
+    k_out = apply(k);
 }
 
 nvinfer1::ITensor* NetworkBuilder::addLinear(nvinfer1::ITensor* x, const std::string& weight_name,
@@ -245,13 +304,23 @@ void NetworkBuilder::build() {
                                       nvinfer1::Dims{4, {-1, lc_.num_hidden_layers, -1, lc_.kv_dim_total()}});
 
     (void)input_ids; (void)position_ids; (void)past_key; (void)past_value;
-    // Task 4.4: RoPE cos/sin tables (temporary output to verify the op builds).
+    // Task 4.5: rotate_half + apply_rotary_pos_emb (temporary: synthesize a
+    // pseudo-query [B, heads, S, head_dim] to verify the rotation builds).
     nvinfer1::ITensor* cos = nullptr;
     nvinfer1::ITensor* sin = nullptr;
     addRotaryEmbedding(position_ids, cos, sin);
-    cos->setName("cos");
-    net_.markOutput(*cos);
-    std::printf("NetworkBuilder.build: skeleton + RoPE cos/sin (cos marked as output)\n");
+    // Build a fake q [1, 32, 1, 64] constant to exercise apply_rotary_pos_emb.
+    // Cast to the build precision so it matches cos/sin (which are cast to dt).
+    std::vector<float> zeros(32 * 64, 0.0f);
+    nvinfer1::Weights zw{nvinfer1::DataType::kFLOAT, zeros.data(), 32 * 64};
+    auto* fake_q_f32 = net_.addConstant(nvinfer1::Dims{4, {1, 32, 1, 64}}, zw)->getOutput(0);
+    auto* fake_q = net_.addCast(*fake_q_f32, precision_to_trt(bc_.precision))->getOutput(0);
+    nvinfer1::ITensor* q_out = nullptr;
+    nvinfer1::ITensor* k_out = nullptr;
+    applyRotaryPosEmb(fake_q, fake_q, cos, sin, q_out, k_out);
+    q_out->setName("q_out");
+    net_.markOutput(*q_out);
+    std::printf("NetworkBuilder.build: skeleton + RoPE + rotate_half + apply_rotary_pos_emb\n");
 }
 
 }  // namespace tt
