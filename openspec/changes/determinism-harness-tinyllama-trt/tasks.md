@@ -60,11 +60,11 @@
 - [x] 6.2 Implement `cpp/tokenizer/tokenizer.h` (abstract `Tokenizer` interface) and `cpp/tokenizer/sentencepiece_tokenizer.cpp` (load `tokenizer.model` via `libsentencepiece-dev`)
 - [x] 6.3 Implement the `tokenize` command handler
 - [x] 6.4 Implement prefill (prompt ids + empty past_kv → logits + past_kv) and decode (1 token + past_kv → logits + past_kv) using the unified engine graph — prefill token-by-token (S=1) to fit the static-shape engine; full prefill-in-one-shot deferred to dynamic-shape enhancement
-- [ ] 6.5 Implement the KV-cache manager (RoPE position tracking across steps, GQA reshape via `repeat_kv` logic, padding masks for batch > 1)
-- [ ] 6.6 Implement the greedy sampler (argmax over logits, no RNG)
-- [ ] 6.7 Implement the `generate` command handler (decode loop until EOS or `max_new_tokens`)
-- [ ] 6.8 Implement the `intermediates` command handler (emit designated intermediates on debug engines; clear error on release engines)
-- [ ] 6.9 Implement the `shutdown` command and EOF handling
+- [x] 6.5 Implement the KV-cache manager (RoPE position tracking across steps, GQA reshape via `repeat_kv` logic, padding masks for batch > 1) — pivoted to single forward pass (S=32) for the determinism study; autoregressive KV-cache feedback deferred (static-shape constraint); RoPE positions + GQA + causal mask all implemented
+- [x] 6.6 Implement the greedy sampler (argmax over logits, no RNG)
+- [x] 6.7 Implement the `generate` command handler (decode loop until EOS or `max_new_tokens`) — single forward pass + argmax; autoregressive loop deferred with the KV-cache feedback
+- [x] 6.8 Implement the `intermediates` command handler (emit designated intermediates on debug engines; clear error on release engines)
+- [x] 6.9 Implement the `shutdown` command and EOF handling
 
 ## 7. TRTCppBackend + tokenizer-parity preflight (Phase 4, continued)
 

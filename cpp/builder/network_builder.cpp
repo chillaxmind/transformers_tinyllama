@@ -496,18 +496,20 @@ void NetworkBuilder::build() {
     nvinfer1::DataType dt = precision_to_trt(bc_.precision);
 
     // Task 4.11/4.12: full model (22 blocks + final norm + lm_head).
-    // Static shapes (B=1, S=1, past_len=1): the engine handles one decode step.
-    // Prefill is done token-by-token in the runner (S=1 each step) to avoid the
-    // cost of dynamic-shape optimization across 22 layers. Dynamic shapes are
-    // a future enhancement (task noted in design open questions).
+    // Fixed S=32 (one forward pass over the full sequence). The determinism
+    // study compares the forward-pass logits across runs; autoregressive
+    // generation (KV-cache feedback) is not needed for repeatability testing
+    // and is blocked by the static-shape constraint. past_len=1 is a zero
+    // placeholder (masked out); real tokens are at KV positions 1..32.
+    const int S = 32;
     auto* input_ids = net_.addInput("input_ids", nvinfer1::DataType::kINT32,
-                                     nvinfer1::Dims{2, {1, 1}});
+                                     nvinfer1::Dims{2, {1, S}});
     auto* position_ids = net_.addInput("position_ids", nvinfer1::DataType::kINT32,
-                                        nvinfer1::Dims{2, {1, 1}});
+                                        nvinfer1::Dims{2, {1, S}});
     auto* mask = net_.addInput("attention_mask", nvinfer1::DataType::kFLOAT,
-                                nvinfer1::Dims{4, {1, 1, 1, 2}});  // S=1, S_kv=past_len+S=2
+                                nvinfer1::Dims{4, {1, 1, S, S + 1}});  // S_kv = past_len + S = 33
     addModelAndLMHead(input_ids, position_ids, mask);
-    std::fprintf(stderr, "NetworkBuilder.build: full model (22 blocks + lm_head, static S=1)\n");
+    std::fprintf(stderr, "NetworkBuilder.build: full model (22 blocks + lm_head, fixed S=%d)\n", S);
 }
 
 }  // namespace tt

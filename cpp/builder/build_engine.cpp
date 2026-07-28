@@ -102,17 +102,17 @@ int main(int argc, char** argv) {
     nb.build();
     std::fprintf(stderr, "build_engine: graph built. configuring profile...\n");
 
-    // Optimization profile: static shapes (B=1, S=1, past_len=1). The runner
-    // does prefill token-by-token (S=1 each step) and carries KV across steps.
+    // Optimization profile: fixed S=32, past_len=1 (zero placeholder).
     auto* profile = builder->createOptimizationProfile();
     auto set_static = [&](const char* name, nvinfer1::Dims d) {
         profile->setDimensions(name, nvinfer1::OptProfileSelector::kMIN, d);
         profile->setDimensions(name, nvinfer1::OptProfileSelector::kOPT, d);
         profile->setDimensions(name, nvinfer1::OptProfileSelector::kMAX, d);
     };
-    set_static("input_ids",      {2, {1, 1}});
-    set_static("position_ids",   {2, {1, 1}});
-    set_static("attention_mask", {4, {1, 1, 1, 2}});
+    const int S = 32;
+    set_static("input_ids",      {2, {1, S}});
+    set_static("position_ids",   {2, {1, S}});
+    set_static("attention_mask", {4, {1, 1, S, S + 1}});
     for (int i = 0; i < lc.num_hidden_layers; ++i) {
         std::string pk = "past_key_" + std::to_string(i);
         std::string pv = "past_value_" + std::to_string(i);

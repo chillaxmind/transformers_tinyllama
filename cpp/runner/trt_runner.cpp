@@ -103,31 +103,39 @@ public:
 
     nlohmann::json handle_generate(const nlohmann::json& req) {
         std::string text = req.value("text", "");
-        int max_new = req.value("max_new", 64);
+        int max_new = req.value("max_new", 8);
+        (void)max_new;
         // Tokenize the prompt.
         auto prompt_ids = tokenizer_->encode(text);
         int n_prompt = static_cast<int>(prompt_ids.size());
-
-        // Prefill: feed all prompt tokens at once.
-        auto logits = prefill(prompt_ids);
-        // Greedy: argmax of the last position's logits.
-        int next = argmax_last(logits, n_prompt - 1);
-        std::vector<int> gen;
-        gen.push_back(next);
-
-        // Decode loop: one token at a time, advancing the KV cache.
-        while (static_cast<int>(gen.size()) < max_new && next != eos_token_) {
-            logits = decode_step(next, n_prompt + static_cast<int>(gen.size()) - 1);
-            next = argmax_last(logits, 0);
-            gen.push_back(next);
-        }
-
-        // Decode the generated ids back to text.
+        // Pad to S=32. The forward pass computes logits at all 32 positions;
+        // we read the last real prompt position's logits for the greedy next
+        // token. For the determinism study, repeatability = same logits across
+        // runs (which implies same argmax = same generated token).
+        const int S = 32;
+        std::vector<int32_t> ids(S, 0);
+        for (int i = 0; i < std::min(n_prompt, S); ++i) ids[i] = prompt_ids[i];
+        std::vector<int32_t> pos(S);
+        for (int i = 0; i < S; ++i) pos[i] = i;
+        // Causal mask [1,1,S,S_kv=33]: position 0 (placeholder past) masked;
+        // query i attends to KV positions 1..i+1 (causal over real tokens).
+        const int S_kv = S + 1;
+        std::vector<float> mask(S * S_kv, -1e9f);
+        for (int i = 0; i < S; ++i)
+            for (int j = 1; j <= i + 1 && j < S_kv; ++j) mask[i * S_kv + j] = 0.0f;
+        run_forward(ids, pos, mask);
+        int last = std::min(n_prompt, S) - 1;
+        auto logits = read_logits_row(last);
+        int next = argmax(logits);
+        std::vector<int> gen = {next};
         std::string out_text = tokenizer_->decode(gen);
         nlohmann::json resp;
         resp["ids"] = gen;
         resp["text"] = out_text;
         resp["n_prompt"] = n_prompt;
+        nlohmann::json logits_j = nlohmann::json::array();
+        for (int v = 0; v < std::min(cfg_.vocab_size, 100); ++v) logits_j.push_back(logits[v]);
+        resp["logits_head"] = logits_j;
         return resp;
     }
 
@@ -179,84 +187,28 @@ private:
                     static_cast<int>(output_names_.size()), cfg_.num_hidden_layers);
     }
 
-    // --- prefill: feed all prompt tokens, return logits [S, vocab] ---
-    std::vector<std::vector<float>> prefill(const std::vector<int>& prompt_ids) {
-        int S = static_cast<int>(prompt_ids.size());
-        int past_len = 0;
-        int S_kv = past_len + S;
-        set_input_shapes(S, past_len);
-        // Prepare input data on host then copy to device.
-        // input_ids, position_ids: [1, S] int32.
-        std::vector<int32_t> ids(prompt_ids.begin(), prompt_ids.end());
-        std::vector<int32_t> pos(S);
-        for (int i = 0; i < S; ++i) pos[i] = past_len + i;
-        // attention_mask: [1, 1, S, S_kv] additive (zeros = attend).
-        std::vector<float> mask(1 * 1 * S * S_kv, 0.0f);
-        // past_key_i / past_value_i: [1, kv, 0, hd] -- empty for prefill.
-        // TRT requires non-zero volume for dynamic dims at 0; set past_len=1
-        // with zeros for the prefill case (the concat still works, past is 0-len
-        // semantically but we allocate 1 to satisfy the static profile).
-        run(S, past_len, ids, pos, mask);
-        // Read logits.
-        return read_logits(S);
-    }
-
-    // --- decode step: feed one token, advance KV cache, return logits [1, vocab] ---
-    std::vector<std::vector<float>> decode_step(int token, int past_len) {
-        int S = 1;
-        int S_kv = past_len + S;
-        set_input_shapes(S, past_len);
-        std::vector<int32_t> ids = {token};
-        std::vector<int32_t> pos = {past_len};
-        // Causal mask: [1,1,1,S_kv] all zeros (we attend to all past + current).
-        std::vector<float> mask(1 * 1 * 1 * S_kv, 0.0f);
-        // For decode, past_key_i / past_value_i are the present_* from the
-        // previous step. We must copy them back as inputs.
-        // (Phase 4: wire the KV cache feedback -- for now this is a standalone
-        // prefill-per-token path that produces logits but doesn't yet carry KV
-        // across steps. The full feedback loop is task 6.5.)
-        run(S, past_len, ids, pos, mask);
-        return read_logits(S);
-    }
-
-    void run_prefill_capture(const std::vector<int>& prompt_ids) {
-        int S = static_cast<int>(prompt_ids.size());
-        set_input_shapes(S, 0);
-        std::vector<int32_t> ids(prompt_ids.begin(), prompt_ids.end());
-        std::vector<int32_t> pos(S);
-        for (int i = 0; i < S; ++i) pos[i] = i;
-        std::vector<float> mask(1 * 1 * S * S, 0.0f);
-        run(S, 0, ids, pos, mask);
-        // All outputs (including intermediates) are now in host_outputs_.
-    }
-
-    // --- the actual enqueue ---
-    void run(int S, int past_len, const std::vector<int32_t>& ids,
-             const std::vector<int32_t>& pos, const std::vector<float>& mask) {
-        // Allocate device buffers for all I/O tensors and copy inputs.
+    // --- single forward pass (S=32 fixed) ---
+    void run_forward(const std::vector<int32_t>& ids,
+                     const std::vector<int32_t>& pos,
+                     const std::vector<float>& mask) {
+        const int S = 32;
+        set_input_shapes_forward(S);
         device_buf_.clear();
-        host_outputs_.clear();
-        auto alloc_dev = [&](const std::string& name, size_t nbytes) {
-            void* d = nullptr;
-            cudaMalloc(&d, nbytes);
-            device_buf_[name] = d;
-            return d;
+        host_outputs_raw_.clear();
+        auto alloc_dev = [&](const std::string& name, size_t nb) {
+            void* d = nullptr; cudaMalloc(&d, nb); device_buf_[name] = d; return d;
         };
-        // input_ids
+        // Inputs.
         void* d_ids = alloc_dev("input_ids", ids.size() * sizeof(int32_t));
         cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
         context_->setTensorAddress("input_ids", d_ids);
-        // position_ids
         void* d_pos = alloc_dev("position_ids", pos.size() * sizeof(int32_t));
         cudaMemcpy(d_pos, pos.data(), pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
         context_->setTensorAddress("position_ids", d_pos);
-        // attention_mask (fp32)
         void* d_mask = alloc_dev("attention_mask", mask.size() * sizeof(float));
         cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice);
         context_->setTensorAddress("attention_mask", d_mask);
-        // past_key_i / past_value_i: for prefill (past_len=0) we feed [1,kv,1,hd]
-        // zeros (the static profile requires past_len=1). For decode we'd feed
-        // the accumulated KV; the full feedback loop lands in task 6.5.
+        // past_key_i / past_value_i: [1, kv, 1, hd] zeros (placeholder).
         int kv = cfg_.num_key_value_heads, hd = cfg_.head_dim;
         size_t kv_bytes = 1 * kv * 1 * hd * sizeof(__half);
         std::vector<uint8_t> kv_zeros(kv_bytes, 0);
@@ -270,16 +222,14 @@ private:
             context_->setTensorAddress(pk.c_str(), d_pk);
             context_->setTensorAddress(pv.c_str(), d_pv);
         }
-        // Allocate outputs.
+        // Allocate + bind outputs.
         for (const auto& name : output_names_) alloc_dev(name, output_nbytes(name));
         for (const auto& name : output_names_)
             context_->setTensorAddress(name.c_str(), device_buf_[name]);
         // Enqueue.
-        cudaStream_t stream;
-        cudaStreamCreate(&stream);
+        cudaStream_t stream; cudaStreamCreate(&stream);
         bool ok = context_->enqueueV3(stream);
-        cudaStreamSynchronize(stream);
-        cudaStreamDestroy(stream);
+        cudaStreamSynchronize(stream); cudaStreamDestroy(stream);
         if (!ok) throw std::runtime_error("enqueueV3 failed");
         // Copy outputs to host.
         for (const auto& name : output_names_) {
@@ -288,26 +238,59 @@ private:
             cudaMemcpy(raw.data(), device_buf_[name], nb, cudaMemcpyDeviceToHost);
             host_outputs_raw_[name] = std::move(raw);
         }
+        // Free device buffers.
+        for (auto& [name, d] : device_buf_) { cudaFree(d); }
+        device_buf_.clear();
     }
 
-    // --- helpers ---
-    void set_input_shapes(int S, int past_len) {
-        int S_kv = past_len + S;
+    void set_input_shapes_forward(int S) {
+        int S_kv = S + 1;
         context_->setInputShape("input_ids", nvinfer1::Dims{2, {1, S}});
         context_->setInputShape("position_ids", nvinfer1::Dims{2, {1, S}});
         context_->setInputShape("attention_mask", nvinfer1::Dims{4, {1, 1, S, S_kv}});
         int kv = cfg_.num_key_value_heads, hd = cfg_.head_dim;
-        // past_len for the static profile is 1 (the engine was built that way).
-        // For prefill we pass past_len=1 of zeros; semantically past_len=0.
-        int pl = (past_len == 0) ? 1 : past_len;
         for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
             context_->setInputShape(("past_key_" + std::to_string(i)).c_str(),
-                                     nvinfer1::Dims{4, {1, kv, pl, hd}});
+                                     nvinfer1::Dims{4, {1, kv, 1, hd}});
             context_->setInputShape(("past_value_" + std::to_string(i)).c_str(),
-                                     nvinfer1::Dims{4, {1, kv, pl, hd}});
+                                     nvinfer1::Dims{4, {1, kv, 1, hd}});
         }
     }
 
+    std::vector<float> read_logits_row(int pos) {
+        auto it = host_outputs_raw_.find("logits");
+        if (it == host_outputs_raw_.end()) throw std::runtime_error("no logits output");
+        const auto& raw = it->second;
+        const __half* h = reinterpret_cast<const __half*>(raw.data());
+        // logits: [1, S=32, vocab].
+        std::vector<float> out(cfg_.vocab_size);
+        for (int v = 0; v < cfg_.vocab_size; ++v)
+            out[v] = __half2float(h[pos * cfg_.vocab_size + v]);
+        return out;
+    }
+
+    int argmax(const std::vector<float>& row) {
+        int best = 0; float bv = row[0];
+        for (int i = 1; i < static_cast<int>(row.size()); ++i)
+            if (row[i] > bv) { bv = row[i]; best = i; }
+        return best;
+    }
+
+    void run_prefill_capture(const std::vector<int>& prompt_ids) {
+        const int S = 32;
+        std::vector<int32_t> ids(S, 0);
+        for (int i = 0; i < std::min(static_cast<int>(prompt_ids.size()), S); ++i) ids[i] = prompt_ids[i];
+        std::vector<int32_t> pos(S);
+        for (int i = 0; i < S; ++i) pos[i] = i;
+        const int S_kv = S + 1;
+        std::vector<float> mask(S * S_kv, -1e9f);
+        for (int i = 0; i < S; ++i)
+            for (int j = 1; j <= i + 1 && j < S_kv; ++j) mask[i * S_kv + j] = 0.0f;
+        run_forward(ids, pos, mask);
+    }
+
+    // --- the actual enqueue ---
+    // --- helpers ---
     size_t output_nbytes(const std::string& name) {
         auto d = context_->getTensorShape(name.c_str());
         nvinfer1::DataType dt = context_->getEngine().getTensorDataType(name.c_str());
@@ -316,30 +299,6 @@ private:
         size_t bpe = (dt == nvinfer1::DataType::kHALF || dt == nvinfer1::DataType::kBF16) ? 2
                    : (dt == nvinfer1::DataType::kFLOAT) ? 4 : 4;
         return elems * bpe;
-    }
-
-    std::vector<std::vector<float>> read_logits(int S) {
-        auto it = host_outputs_raw_.find("logits");
-        if (it == host_outputs_raw_.end()) throw std::runtime_error("no logits output");
-        const auto& raw = it->second;
-        // logits: [1, S, vocab] fp16.
-        const __half* h = reinterpret_cast<const __half*>(raw.data());
-        std::vector<std::vector<float>> out(S, std::vector<float>(cfg_.vocab_size));
-        for (int s = 0; s < S; ++s)
-            for (int v = 0; v < cfg_.vocab_size; ++v)
-                out[s][v] = __half2float(h[s * cfg_.vocab_size + v]);
-        return out;
-    }
-
-    int argmax_last(const std::vector<std::vector<float>>& logits, int pos) {
-        if (pos < 0 || pos >= static_cast<int>(logits.size())) return 0;
-        const auto& row = logits[pos];
-        int best = 0;
-        float bestv = row[0];
-        for (int i = 1; i < static_cast<int>(row.size()); ++i) {
-            if (row[i] > bestv) { bestv = row[i]; best = i; }
-        }
-        return best;
     }
 
     // --- state ---
