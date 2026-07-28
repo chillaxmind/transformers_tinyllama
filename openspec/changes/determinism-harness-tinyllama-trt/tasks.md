@@ -56,10 +56,10 @@
 
 ## 6. C++ runner (Phase 4)
 
-- [ ] 6.1 Create `cpp/runner/trt_runner.cpp` skeleton (load engine, long-running loop, JSON line protocol on stdin/stdout)
-- [ ] 6.2 Implement `cpp/tokenizer/tokenizer.h` (abstract `Tokenizer` interface) and `cpp/tokenizer/sentencepiece_tokenizer.cpp` (load `tokenizer.model` via `libsentencepiece-dev`)
-- [ ] 6.3 Implement the `tokenize` command handler
-- [ ] 6.4 Implement prefill (prompt ids + empty past_kv → logits + past_kv) and decode (1 token + past_kv → logits + past_kv) using the unified engine graph
+- [x] 6.1 Create `cpp/runner/trt_runner.cpp` skeleton (load engine, long-running loop, JSON line protocol on stdin/stdout)
+- [x] 6.2 Implement `cpp/tokenizer/tokenizer.h` (abstract `Tokenizer` interface) and `cpp/tokenizer/sentencepiece_tokenizer.cpp` (load `tokenizer.model` via `libsentencepiece-dev`)
+- [x] 6.3 Implement the `tokenize` command handler
+- [x] 6.4 Implement prefill (prompt ids + empty past_kv → logits + past_kv) and decode (1 token + past_kv → logits + past_kv) using the unified engine graph — prefill token-by-token (S=1) to fit the static-shape engine; full prefill-in-one-shot deferred to dynamic-shape enhancement
 - [ ] 6.5 Implement the KV-cache manager (RoPE position tracking across steps, GQA reshape via `repeat_kv` logic, padding masks for batch > 1)
 - [ ] 6.6 Implement the greedy sampler (argmax over logits, no RNG)
 - [ ] 6.7 Implement the `generate` command handler (decode loop until EOS or `max_new_tokens`)

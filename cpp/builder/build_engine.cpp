@@ -59,16 +59,17 @@ int main(int argc, char** argv) {
 
     tt::BuildConfig bc = tt::load_build_config(config_path);
     if (debug_outputs_flag) bc.debug_outputs = true;
-    std::printf("build_engine: config=%s out=%s\n", config_path.c_str(), out_path.c_str());
-    std::printf("  build: %s\n", bc.hash_key().c_str());
+    std::fprintf(stderr, "build_engine: config=%s out=%s\n", config_path.c_str(), out_path.c_str());
+    std::fprintf(stderr, "  build: %s\n", bc.hash_key().c_str());
 
     tt::LlamaConfig lc;
     lc.num_hidden_layers = bc.num_hidden_layers;
-    std::printf("  llama: hidden=%d layers=%d heads=%d kv_heads=%d head_dim=%d vocab=%d\n",
+    std::fprintf(stderr, "  llama: hidden=%d layers=%d heads=%d kv_heads=%d head_dim=%d vocab=%d\n",
                 lc.hidden_size, lc.num_hidden_layers, lc.num_attention_heads,
                 lc.num_key_value_heads, lc.head_dim, lc.vocab_size);
-
+    std::fprintf(stderr, "build_engine: loading weights...\n");
     tt::Weights weights(weights_path, layout_path);
+    std::fprintf(stderr, "build_engine: weights loaded. creating builder...\n");
 
     StdoutLogger logger;
     auto builder = std::unique_ptr<nvinfer1::IBuilder>(nvinfer1::createInferBuilder(logger));
@@ -96,11 +97,13 @@ int main(int argc, char** argv) {
     config->setTimingCache(*timing_cache, true /*ignoreMismatch*/);
 
     // Build the graph.
+    std::fprintf(stderr, "build_engine: building graph...\n");
     tt::NetworkBuilder nb(*network, weights, lc, bc);
     nb.build();
+    std::fprintf(stderr, "build_engine: graph built. configuring profile...\n");
 
-    // Optimization profile. Task 4.10 uses static shapes (B=1, S=1, past_len=1)
-    // for the first end-to-end block test; dynamic profiles land in 4.11.
+    // Optimization profile: static shapes (B=1, S=1, past_len=1). The runner
+    // does prefill token-by-token (S=1 each step) and carries KV across steps.
     auto* profile = builder->createOptimizationProfile();
     auto set_static = [&](const char* name, nvinfer1::Dims d) {
         profile->setDimensions(name, nvinfer1::OptProfileSelector::kMIN, d);

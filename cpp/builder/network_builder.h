@@ -51,6 +51,7 @@ private:
                                   int out_features);
     // 4.7 repeat_kv (GQA)
     nvinfer1::ITensor* addRepeatKV(nvinfer1::ITensor* kv, int n_rep);
+    nvinfer1::ITensor* addRepeatKVStatic(nvinfer1::ITensor* kv, int n_rep);
     // 4.8 eager_attention_forward (math: QK^T/scale, +mask, softmax, @V, transpose)
     nvinfer1::ITensor* addAttentionMath(nvinfer1::ITensor* q, nvinfer1::ITensor* k,
                                          nvinfer1::ITensor* v, nvinfer1::ITensor* mask);
@@ -93,6 +94,7 @@ private:
     // Storage for small scalar constants (eps, scaling) so their addresses
     // stay valid for the lifetime of network construction.
     std::vector<float> scalar_pool_;
+    std::vector<int64_t> lit_pool_;  // stable storage for n_rep int64 constants
     // Intermediate tensors collected during graph construction, marked as
     // network outputs when bc_.debug_outputs is true (the drift-map apparatus).
     std::vector<std::pair<std::string, nvinfer1::ITensor*>> intermediates_;

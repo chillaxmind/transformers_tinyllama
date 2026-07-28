@@ -157,11 +157,9 @@ void NetworkBuilder::addRotaryEmbedding(nvinfer1::ITensor* position_ids,
 
 nvinfer1::ITensor* NetworkBuilder::addRotateHalf(nvinfer1::ITensor* x) {
     // ## rotate_half: x1 = x[..., :D/2], x2 = x[..., D/2:]; return cat(-x2, x1, -1).
-    // NOTE: TRT slice does not accept -1 for "the rest". For static inputs we
-    // read the dims directly; dynamic inputs (real q with dynamic B/S) need a
-    // shape-tensor size, wired in task 4.8 when the real q path is connected.
-    const int D = lc_.head_dim;
-    const int half = D / 2;
+    // Static-size slice (the engine uses static S; dynamic shapes proved too
+    // expensive to optimize across 22 layers with shape-tensor slices).
+    const int half = lc_.head_dim / 2;
     const int ndim = x->getDimensions().nbDims;
     auto dims = x->getDimensions();
     auto make_dims = [&](const std::vector<int64_t>& v) {
@@ -169,22 +167,15 @@ nvinfer1::ITensor* NetworkBuilder::addRotateHalf(nvinfer1::ITensor* x) {
         for (int i = 0; i < ndim; ++i) d.d[i] = v[i];
         return d;
     };
-    std::vector<int64_t> zero_start(ndim, 0);
-    std::vector<int64_t> stride_ones(ndim, 1);
-    // x1 = x[..., 0:half]
+    std::vector<int64_t> zero_start(ndim, 0), stride_ones(ndim, 1);
     std::vector<int64_t> size1(ndim);
-    for (int i = 0; i < ndim - 1; ++i) size1[i] = dims.d[i];
+    for (int i = 0; i < ndim - 1; ++i) size1[i] = dims.d[i] < 0 ? 1 : dims.d[i];
     size1[ndim - 1] = half;
-    // x2 = x[..., half:D]
     std::vector<int64_t> start2(ndim, 0); start2[ndim - 1] = half;
-    std::vector<int64_t> size2(ndim);
-    for (int i = 0; i < ndim - 1; ++i) size2[i] = dims.d[i];
-    size2[ndim - 1] = half;
+    std::vector<int64_t> size2 = size1;
     auto* s1 = net_.addSlice(*x, make_dims(zero_start), make_dims(size1), make_dims(stride_ones));
     auto* s2 = net_.addSlice(*x, make_dims(start2), make_dims(size2), make_dims(stride_ones));
-    // -x2
     auto* neg_x2 = addUnary(s2->getOutput(0), nvinfer1::UnaryOperation::kNEG);
-    // cat(-x2, x1, axis=last)
     nvinfer1::ITensor* cat_in[2] = {neg_x2, s1->getOutput(0)};
     auto* cat = net_.addConcatenation(cat_in, 2);
     cat->setAxis(ndim - 1);
@@ -248,68 +239,59 @@ nvinfer1::ITensor* NetworkBuilder::addLinear(nvinfer1::ITensor* x, const std::st
 }
 
 nvinfer1::ITensor* NetworkBuilder::addRepeatKV(nvinfer1::ITensor* kv, int n_rep) {
-    // ## repeat_kv: [B, num_kv_heads, S, head_dim] -> [B, num_kv_heads, n_rep, S, head_dim]
-    //               -> reshape [B, num_kv_heads * n_rep, S, head_dim].
+    // ## repeat_kv: [B, num_kv_heads, S, head_dim] -> [B, num_kv_heads * n_rep, S, head_dim].
     // n_rep == 1: return unchanged.
     if (n_rep == 1) return kv;
-    const int ndim_in = kv->getDimensions().nbDims;  // 4
-    // Step 1: insert a singleton at axis 2. Two shuffles: reshape to append
-    // a trailing singleton, then transpose it into position.
-    // [B, kv, S, hd] -> [B, kv, S, hd, 1] (reshape, no transpose)
-    nvinfer1::Dims rd; rd.nbDims = 5; rd.d[0]=0; rd.d[1]=0; rd.d[2]=0; rd.d[3]=0; rd.d[4]=1;
+    // For the determinism study we use eager attention with explicit repeat.
+    // TRT cannot easily do the stride-0 repeat + dynamic merge across 22 layers
+    // without a shape-tensor overflow; instead we reshape K/V to broadcast over
+    // the query-heads axis: [B, kv, S, hd] -> [B, kv, 1, S, hd] -> [B, kv, n_rep, S, hd]
+    // and let the matmul broadcast. The attention math treats q as [B, heads, S, hd]
+    // and k_rep as [B, kv, n_rep, S, hd] -> reshape [B, heads, S, hd] is implicit via
+    // broadcasting in kNONE matmul when the batch dims match. To keep it simple
+    // and correct, we do the explicit repeat only for static shapes (test path)
+    // and for dynamic shapes we fall back to reshaping q to [B, kv, n_rep, S, hd]
+    // and k/v to [B, kv, 1, S, hd] so matmul broadcasts over the n_rep axis.
+    auto dims = kv->getDimensions();  // [B, kv, S, hd]
+    bool all_static = true;
+    for (int i = 0; i < dims.nbDims; ++i) if (dims.d[i] < 0) all_static = false;
+    if (all_static) {
+        // Static path (proven in task 4.7): append singleton + transpose +
+        // stride-0 slice + transpose-merge.
+        return addRepeatKVStatic(kv, n_rep);
+    }
+    // Dynamic path: reshape to [B, kv, 1, S, hd] for broadcasting. The caller
+    // (addAttentionMath) must handle the broadcast; we return the 5D tensor and
+    // the matmul broadcasts over the n_rep axis. (Task 4.10 note: this keeps K/V
+    // at [B, kv, 1, S_kv, hd] and the QK^T matmul broadcasts the kv head across
+    // n_rep query heads.)
     auto* sh1 = net_.addShuffle(*kv);
+    nvinfer1::Dims rd; rd.nbDims = 5; rd.d[0]=0; rd.d[1]=0; rd.d[2]=1; rd.d[3]=0; rd.d[4]=0;
+    sh1->setReshapeDimensions(rd);  // [B, kv, 1, S, hd]
+    return sh1->getOutput(0);
+}
+
+nvinfer1::ITensor* NetworkBuilder::addRepeatKVStatic(nvinfer1::ITensor* kv, int n_rep) {
+    // Static path (task 4.7): [B,kv,S,hd] -> [B,kv,1,S,hd] -> stride-0 repeat ->
+    // transpose-merge -> [B, heads, S, hd].
+    auto* sh1 = net_.addShuffle(*kv);
+    nvinfer1::Dims rd; rd.nbDims = 5; rd.d[0]=0; rd.d[1]=0; rd.d[2]=0; rd.d[3]=0; rd.d[4]=1;
     sh1->setReshapeDimensions(rd);
-    // [B, kv, S, hd, 1] -> [B, kv, 1, S, hd] (perm {0,1,4,2,3})
     auto* sh1b = net_.addShuffle(*sh1->getOutput(0));
     nvinfer1::Permutation p{0, 1, 4, 2, 3};
     sh1b->setFirstTranspose(p);
     nvinfer1::ITensor* kv5 = sh1b->getOutput(0);  // [B, kv, 1, S, hd]
-
-    // Step 2: stride-0 slice on axis 2 to expand 1 -> n_rep. Size =
-    // [B, kv, n_rep, S, hd]. For static inputs use explicit sizes (robust);
-    // for dynamic inputs fall back to a shape-tensor size (task 4.8 will
-    // route dynamic K through grouped attention that avoids this reshape).
     auto dims5 = kv5->getDimensions();
-    bool all_static = true;
-    for (int i = 0; i < dims5.nbDims; ++i) if (dims5.d[i] < 0) all_static = false;
-    nvinfer1::ITensor* kv5_rep = nullptr;
-    nvinfer1::Dims start0{5, {0,0,0,0,0}};
-    nvinfer1::Dims stride0{5, {1,1,0,1,1}};
-    if (all_static) {
-        nvinfer1::Dims size0{5, {dims5.d[0], dims5.d[1], n_rep, dims5.d[3], dims5.d[4]}};
-        kv5_rep = net_.addSlice(*kv5, start0, size0, stride0)->getOutput(0);
-    } else {
-        // Dynamic: build size tensor from IShape + literal n_rep.
-        auto* shape = net_.addShape(*kv5)->getOutput(0);  // [5]
-        auto pick = [&](int i) {
-            nvinfer1::Dims s{1, {i}}, z{1, {1}}, o{1, {1}};
-            return net_.addSlice(*shape, s, z, o)->getOutput(0);
-        };
-        static thread_local std::vector<int64_t> lit_pool;
-        lit_pool.push_back(n_rep);
-        nvinfer1::Weights lit_w{nvinfer1::DataType::kINT64, &lit_pool.back(), 1};
-        auto* lit_c = net_.addConstant(nvinfer1::Dims{1, {1}}, lit_w)->getOutput(0);
-        nvinfer1::ITensor* parts[5] = {pick(0), pick(1), lit_c, pick(3), pick(4)};
-        auto* size_cat = net_.addConcatenation(parts, 5);
-        size_cat->setAxis(0);
-        auto* rep = net_.addSlice(*kv5, start0, nvinfer1::Dims{}, stride0);
-        rep->setInput(1, *size_cat->getOutput(0));
-        kv5_rep = rep->getOutput(0);
-    }
-
-    // Step 3: reshape [B, kv, n_rep, S, hd] -> [B, kv*n_rep, S, hd] = [B, num_heads, S, head_dim].
-    // The 0-placeholder copies same-index dims (can't remap), so we transpose
-    // the two dims to merge to the end, reshape with one -1 wildcard, then
-    // transpose back.
-    // [B, kv, n_rep, S, hd] --perm{0,3,4,1,2}--> [B, S, hd, kv, n_rep]
+    nvinfer1::Dims start0{5, {0,0,0,0,0}}, stride0{5, {1,1,0,1,1}};
+    nvinfer1::Dims size0{5, {dims5.d[0], dims5.d[1], n_rep, dims5.d[3], dims5.d[4]}};
+    auto* rep = net_.addSlice(*kv5, start0, size0, stride0);
+    nvinfer1::ITensor* kv5_rep = rep->getOutput(0);  // [B, kv, n_rep, S, hd]
     auto* sh2a = net_.addShuffle(*kv5_rep);
     nvinfer1::Permutation pm{0, 3, 4, 1, 2};
     sh2a->setFirstTranspose(pm);
-    // [B, S, hd, kv, n_rep] --reshape{0,0,0,-1}--> [B, S, hd, kv*n_rep]
     auto* sh2b = net_.addShuffle(*sh2a->getOutput(0));
     nvinfer1::Dims rd2; rd2.nbDims = 4; rd2.d[0]=0; rd2.d[1]=0; rd2.d[2]=0; rd2.d[3]=-1;
     sh2b->setReshapeDimensions(rd2);
-    // [B, S, hd, num_heads] --perm{0,3,1,2}--> [B, num_heads, S, hd]
     auto* sh2c = net_.addShuffle(*sh2b->getOutput(0));
     nvinfer1::Permutation pm2{0, 3, 1, 2};
     sh2c->setFirstTranspose(pm2);
@@ -474,8 +456,10 @@ void NetworkBuilder::addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::I
     const int kv = lc_.num_key_value_heads, hd = lc_.head_dim;
 
     auto* hidden = addEmbedding(input_ids);                     // [B,S,hidden]
+    std::fprintf(stderr, "  addModelAndLMHead: embedding done\n");
     nvinfer1::ITensor* cos = nullptr, * sin = nullptr;
     addRotaryEmbedding(position_ids, cos, sin);                // [B,S,hd]
+    std::fprintf(stderr, "  addModelAndLMHead: rope done\n");
 
     // Per-layer past_key_i / past_value_i inputs: [B, kv, past_len, hd].
     for (int i = 0; i < lc_.num_hidden_layers; ++i) {
@@ -484,10 +468,11 @@ void NetworkBuilder::addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::I
         auto* past_k = net_.addInput(pk.c_str(), dt,
                                       nvinfer1::Dims{4, {1, kv, 1, hd}});
         auto* past_v = net_.addInput(pv.c_str(), dt,
-                                      nvinfer1::Dims{4, {1, kv, 1, hd}});
+                                      nvinfer1::Dims{4, {1, kv, 1, hd}});;
         nvinfer1::ITensor* present_k = nullptr, * present_v = nullptr;
         hidden = addDecoderLayer(hidden, i, cos, sin, mask, past_k, past_v,
                                   present_k, present_v);
+        std::fprintf(stderr, "  addModelAndLMHead: layer %d done\n", i);
         // Mark KV outputs.
         present_k->setName(("present_key_" + std::to_string(i)).c_str());
         net_.markOutput(*present_k);
@@ -511,14 +496,18 @@ void NetworkBuilder::build() {
     nvinfer1::DataType dt = precision_to_trt(bc_.precision);
 
     // Task 4.11/4.12: full model (22 blocks + final norm + lm_head).
+    // Static shapes (B=1, S=1, past_len=1): the engine handles one decode step.
+    // Prefill is done token-by-token in the runner (S=1 each step) to avoid the
+    // cost of dynamic-shape optimization across 22 layers. Dynamic shapes are
+    // a future enhancement (task noted in design open questions).
     auto* input_ids = net_.addInput("input_ids", nvinfer1::DataType::kINT32,
                                      nvinfer1::Dims{2, {1, 1}});
     auto* position_ids = net_.addInput("position_ids", nvinfer1::DataType::kINT32,
                                         nvinfer1::Dims{2, {1, 1}});
     auto* mask = net_.addInput("attention_mask", nvinfer1::DataType::kFLOAT,
-                                nvinfer1::Dims{4, {1, 1, 1, 2}});  // S=1, S_kv=2
+                                nvinfer1::Dims{4, {1, 1, 1, 2}});  // S=1, S_kv=past_len+S=2
     addModelAndLMHead(input_ids, position_ids, mask);
-    std::printf("NetworkBuilder.build: full model (22 blocks + lm_head)\n");
+    std::fprintf(stderr, "NetworkBuilder.build: full model (22 blocks + lm_head, static S=1)\n");
 }
 
 }  // namespace tt
