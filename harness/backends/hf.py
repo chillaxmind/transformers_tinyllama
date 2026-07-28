@@ -41,25 +41,26 @@ class HFBackend:
         self._register_hooks()
 
     def _register_hooks(self) -> None:
-        """Register forward hooks on modules named by the probe-point symbols.
-
-        Probe-point symbols look like 'LlamaAttention.forward'. We map the
-        class prefix to the corresponding module instance(s) in the model and
-        hook their forward to capture the output tensor."""
+        """Register forward hooks on the model's decoder layers, naming
+        intermediates to match the TRT runner's scheme (layer_N.attn_out,
+        layer_N.mlp_out, layer_N.block_out, model.final_norm) so the
+        graph-correctness preflight can compare them by name."""
         self._clear_hooks()
-        # Build a map of class-name -> list of modules of that type.
-        by_classname: dict[str, list[torch.nn.Module]] = {}
-        for mod in self._model.modules():
-            cls = type(mod).__name__
-            by_classname.setdefault(cls, []).append(mod)
-
-        for pp in self._probe_points:
-            cls_name = pp.symbol.split(".")[0]
-            candidates = by_classname.get(cls_name, [])
-            for idx, mod in enumerate(candidates):
-                name = pp.symbol if len(candidates) == 1 else f"{pp.symbol}#{idx}"
-                hook = mod.register_forward_hook(self._make_hook(name))
-                self._hooks.append(hook)
+        # Hook each decoder layer's sub-modules.
+        for idx, layer in enumerate(self._model.model.layers):
+            # self_attn output -> layer_N.attn_out
+            h = layer.self_attn.register_forward_hook(self._make_hook(f"layer_{idx}.attn_out"))
+            self._hooks.append(h)
+            # mlp output -> layer_N.mlp_out
+            h = layer.mlp.register_forward_hook(self._make_hook(f"layer_{idx}.mlp_out"))
+            self._hooks.append(h)
+            # whole block output -> layer_N.block_out
+            h = layer.register_forward_hook(self._make_hook(f"layer_{idx}.block_out"))
+            self._hooks.append(h)
+        # final norm -> model.final_norm
+        if hasattr(self._model, 'model') and hasattr(self._model.model, 'norm'):
+            h = self._model.model.norm.register_forward_hook(self._make_hook("model.final_norm"))
+            self._hooks.append(h)
 
     def _make_hook(self, name: str):
         def hook_fn(_module, _inputs, output):

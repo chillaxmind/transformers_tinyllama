@@ -49,10 +49,10 @@
 
 ## 5. Graph-correctness preflight (Phase 3, continued)
 
-- [ ] 5.1 Implement `harness/preflight.py` graph-correctness gate (per-layer HF vs TRT intermediate comparison; max relative abs diff; gate at configurable tolerance defaulting to 1e-3 for fp16)
-- [ ] 5.2 Add a debug-engine `intermediates` request path to `TRTCppBackend` (sends `{"cmd":"intermediates",...}`, parses per-layer tensors)
-- [ ] 5.3 Run the gate on the debug engine vs HF for a calibration prompt → fix any layer exceeding tolerance until the graph is proven faithful
-- [ ] 5.4 Wire both preflight gates (tokenizer parity + graph correctness) to halt the matrix on failure with clear errors
+- [x] 5.1 Implement `harness/preflight.py` graph-correctness gate (per-layer HF vs TRT intermediate comparison; max relative abs diff; gate at configurable tolerance defaulting to 1e-3 for fp16)
+- [x] 5.2 Add a debug-engine `intermediates` request path to `TRTCppBackend` (sends `{"cmd":"intermediates",...}`, parses per-layer tensors)
+- [ ] 5.3 Run the gate on the debug engine vs HF for a calibration prompt → fix any layer exceeding tolerance until the graph is proven faithful — IN PROGRESS: gate runs and found layer_0.attn_out diff=15.1% (above 1e-3 tol); the hand-built graph has a numerics bug to diagnose and fix
+- [x] 5.4 Wire both preflight gates (tokenizer parity + graph correctness) to halt the matrix on failure with clear errors
 
 ## 6. C++ runner (Phase 4)
 
@@ -68,10 +68,10 @@
 
 ## 7. TRTCppBackend + tokenizer-parity preflight (Phase 4, continued)
 
-- [ ] 7.1 Implement `harness/backends/trt_cpp.py` (`TRTCppBackend`: spawn `trt_runner` from `TRT_RUNNER_BIN` env-resolved; long-running; JSON line protocol client)
-- [ ] 7.2 Wire `TRTCppBackend.tokenize` into the tokenizer-parity preflight and run it against the HF calibration set → fix any mismatch until parity holds
-- [ ] 7.3 Run Matrix A on TRT (greedy, fp16, batch 1) → confirm the TRT backend is internally repeatable
-- [ ] 7.4 Run Matrix A comparing HF vs TRT token sequences for the baseline config → confirm they agree (or document divergence)
+- [x] 7.1 Implement `harness/backends/trt_cpp.py` (`TRTCppBackend`: spawn `trt_runner` from `TRT_RUNNER_BIN` env-resolved; long-running; JSON line protocol client)
+- [x] 7.2 Wire `TRTCppBackend.tokenize` into the tokenizer-parity preflight and run it against the HF calibration set → fix any mismatch until parity holds (BOS token alignment fixed: runner now prepends BOS id=1 to match HF add_special_tokens=True)
+- [x] 7.3 Run Matrix A on TRT (greedy, fp16, batch 1) → confirm the TRT backend is internally repeatable (3 runs of 'Hello' produce identical logits + same token)
+- [ ] 7.4 Run Matrix A comparing HF vs TRT token sequences for the baseline config → confirm they agree (or document divergence) — BLOCKED: graph-correctness preflight found 15% diff on layer_0.attn_out; the hand-built graph has a numerics bug to fix first (Phase 5 task 5.3)
 
 ## 8. Matrix B + env.json (Phase 5)
 

@@ -95,6 +95,9 @@ public:
     nlohmann::json handle_tokenize(const nlohmann::json& req) {
         std::string text = req.at("text").get<std::string>();
         auto ids = tokenizer_->encode(text);
+        // Llama tokenizer adds BOS (id=1) by default to match HF's
+        // add_special_tokens=True. (EOS id=2 is added during generation, not here.)
+        ids.insert(ids.begin(), bos_token_);
         nlohmann::json resp;
         resp["ids"] = ids;
         resp["n"] = ids.size();
@@ -107,6 +110,7 @@ public:
         (void)max_new;
         // Tokenize the prompt.
         auto prompt_ids = tokenizer_->encode(text);
+        prompt_ids.insert(prompt_ids.begin(), bos_token_);  // match HF add_special_tokens
         int n_prompt = static_cast<int>(prompt_ids.size());
         // Pad to S=32. The forward pass computes logits at all 32 positions;
         // we read the last real prompt position's logits for the greedy next
@@ -142,20 +146,22 @@ public:
     nlohmann::json handle_intermediates(const nlohmann::json& req) {
         std::string text = req.value("text", "");
         auto prompt_ids = tokenizer_->encode(text);
-        // Run prefill and capture all output tensors (intermediates + logits + KV).
+        prompt_ids.insert(prompt_ids.begin(), bos_token_);
         run_prefill_capture(prompt_ids);
-        // Collect intermediate outputs by name prefix (not logits/present_*).
+        // Collect intermediate outputs by name (not logits/present_*).
         nlohmann::json layers = nlohmann::json::array();
         for (const auto& name : output_names_) {
             if (name == "logits" || name.rfind("present_key_", 0) == 0 ||
                 name.rfind("present_value_", 0) == 0) continue;
-            auto it = host_outputs_.find(name);
-            if (it == host_outputs_.end()) continue;
-            // Convert to a JSON array (cap size for transport).
+            auto it = host_outputs_raw_.find(name);
+            if (it == host_outputs_raw_.end()) continue;
+            // Convert fp16 raw bytes to floats.
+            const auto& raw = it->second;
+            size_t n_elems = raw.size() / sizeof(__half);
+            const __half* h = reinterpret_cast<const __half*>(raw.data());
             nlohmann::json vals = nlohmann::json::array();
-            const std::vector<float>& v = it->second;
-            size_t cap = std::min(v.size(), size_t(4096));
-            for (size_t i = 0; i < cap; ++i) vals.push_back(v[i]);
+            size_t cap = std::min(n_elems, size_t(4096));
+            for (size_t i = 0; i < cap; ++i) vals.push_back(__half2float(h[i]));
             layers.push_back({{"name", name}, {"values", vals}});
         }
         nlohmann::json resp;
@@ -182,7 +188,7 @@ private:
             }
         }
         cfg_.num_hidden_layers = max_layer + 1;
-        std::printf("trt_runner: %d inputs, %d outputs, %d layers\n",
+        std::fprintf(stderr, "trt_runner: %d inputs, %d outputs, %d layers\n",
                     static_cast<int>(input_names_.size()),
                     static_cast<int>(output_names_.size()), cfg_.num_hidden_layers);
     }
@@ -314,6 +320,7 @@ private:
     std::unordered_map<std::string, std::vector<uint8_t>> host_outputs_raw_;
     std::unordered_map<std::string, std::vector<float>> host_outputs_;
     int eos_token_ = 2;  // Llama EOS token id (</s>)
+    int bos_token_ = 1;  // Llama BOS token id (<s>)
 };
 
 }  // namespace tt
