@@ -1,0 +1,21 @@
+# Matrix config: greedy, fp16, sdpa, batch 1 — the baseline repeatability test.
+# Run with: python -m harness.run --matrix configs/matrix/greedy_fp16.yaml
+
+model: tinyllama-chat-1.1b
+n_runs: 5
+max_new_tokens: 32
+
+build:
+  precision: fp16
+  attn_impl: sdpa
+  debug_outputs: true
+
+runtimes:
+  - batch_size: 1
+    pad_side: left
+    decoding: greedy
+    max_new_tokens: 32
+
+prompts:
+  - "Hello, how are you today?"
+  - "The capital of France is"

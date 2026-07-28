@@ -1,0 +1,11 @@
+# Build artifacts
+build/
+engines/
+reports/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Docker — images are not committed
+# (engines/ holds .engine + build.json; only build.json would be committed,
+# but engines/ is gitignored wholesale per the runtime-environment spec)

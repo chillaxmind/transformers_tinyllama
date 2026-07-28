@@ -1,0 +1,26 @@
+# configs/models.yaml — model registry for the determinism harness.
+#
+# Each model entry tells the harness:
+#   - which HuggingFace model id to load (HFBackend)
+#   - which architecture to dispatch to (selects the TRT builder + HF module)
+#   - which pca capability names define the preflight probe-point set
+#
+# defaults.transformers_repo is the local clone of the HF transformers repo;
+# defaults.pca_subdir is the metadata directory within it. Both are overridable
+# via env vars TT_TRANSFORMERS_REPO / TT_PCA_DIR (see harness/paths.py).
+
+defaults:
+  transformers_repo: ~/puffer/fourth/transformers
+  pca_subdir: pca
+
+models:
+  tinyllama-chat-1.1b:
+    hf_id: TinyLlama/TinyLlama-1.1B-Chat-v1.0
+    architecture: llama
+    capabilities:
+      - llama-modeling
+      - llama-configuration
+      - llama-tokenization
+    # Per-model overrides (optional):
+    # transformers_repo: /some/other/clone
+    # pca_dir: /absolute/path/to/pca

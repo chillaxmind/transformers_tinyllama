@@ -1,0 +1,991 @@
+# DESIGN THOUGHTS V0
+## A Determinism Harness for TinyLlama Inference (HF Transformers + hand-built TensorRT C++)
+
+This document captures the complete design thinking from the explore-mode
+conversation that preceded the OpenSpec change proposal. It is human-readable
+record of *why* every architectural decision was made, the forks we considered
+and rejected, and the consequences each decision carries. It is not a spec; the
+OpenSpec change (`proposal.md`, `design.md`, `specs/*`, `tasks.md`) is the
+formal artifact. This is the story behind it.
+
+---
+
+## 1. THE PROBLEM, SHARPENED
+
+**Stated goal:** Test that TinyLlama's inference output is repeatable for a
+given input, same-environment. Build a harness that runs N configs and reports
+a determinism matrix. The inference setup is the thing under test, not the
+model. TinyLlama-Chat-1.1B is the initial model; HuggingFace Transformers is
+the initial backend; a plain TensorRT C++ backend comes later.
+
+### 1.1 What "repeatable" actually means
+
+LLM output is `f(prompt, weights, DECODING, HARDWARE, BACKEND, SEED)`. The
+decoding strategy splits the world:
+
+- **Stochastic decoding** (temperature, top-k): repeatable only if you pin a
+  seed AND the RNG path is identical across runs.
+- **Deterministic decoding** (greedy / temp=0): repeatable *in principle*, but
+  in practice still leaks non-determinism from GPU kernel atomics (matmul
+  reductions, flash-attention) and backend batching (same prompt, different
+  batch sizes → padded results differ).
+
+We chose **same-environment repeatable**: same machine, same build, same
+backend → identical token sequence. Cross-environment (any machine, any
+backend → identical) is out of scope and usually impossible.
+
+### 1.2 Three flavors of repeatability (we picked #2)
+
+| Flavor | Meaning | Status |
+|---|---|---|
+| Same-process | Run twice in one script → identical | trivial |
+| **Same-environment** | Run twice across processes, same machine/build → identical | **our target** |
+| Cross-environment | Same prompt+weights on any machine/backend → identical | out of scope |
+
+### 1.3 What is "the output"?
+
+```
+   raw logits  →  argmax token ids  →  decoded text string
+   most exact,    deterministic         most human-meaningful,
+   most fragile   comparison            most forgiving
+```
+
+We compare on **token ids**, not logits or strings. Logits aren't reliably
+exposed by plain TRT; strings hide tokenizer whitespace quirks. Token-id
+sequence is exact, backend-portable, and human-eyeballable once decoded.
+
+---
+
+## 2. THE FOUR KEY DECISIONS (AND THEIR CONSEQUENCES)
+
+Each decision below rewrites part of the architecture. The consequences are
+traced through in full because they generate real requirements the spec must
+carry.
+
+### 2.1 Decision 1 — Plain TensorRT in C++, not TensorRT-LLM
+
+TensorRT-LLM and plain TensorRT-C++ are not two flavors of the same adapter.
+They're different layers of the stack:
+
+```
+   TensorRT-LLM                         plain TensorRT (C++)
+   ─────────────                        ───────────────────
+   "I give you an LLM, you run it"      "I give you an engine file,
+                                         you drive every cycle"
+   • Python bindings                    • C++ engine API only
+   • tokenization handled               • YOU tokenize
+   • KV cache managed                   • YOU manage KV cache
+   • sampling / beam search             • YOU implement sampling
+   • generate() loop                    • YOU write the decode loop
+   • model export tools                 • YOU export to TRT network
+   • built ON TOP of TensorRT           • IS TensorRT
+```
+
+**Consequence:** the adapter is a subprocess C++ binary, not a Python class.
+The comparison layer (which only ever sees `list[int]` token ids) doesn't
+change, but everything *behind* one adapter implementation gets much heavier.
+
+**Why this is worth it for a determinism study specifically:**
+
+```
+   With TRT-LLM:   drift HF↔TRTLLM could be from
+                     (a) TRT kernel math, OR
+                     (b) TRT-LLM's Python sampling wrapper, OR
+                     (c) TRT-LLM's KV cache strategy
+                   → confounded; hard to attribute the cause
+
+   With plain C++: you own (b) and (c). You make them provably identical
+                   to HF's logic. Any drift is attributable to (a) —
+                   TRT kernels — ALONE.
+                   → a clean experiment with one variable
+```
+
+The spec describes the C++ backend directly and skips designing for TRT-LLM.
+They're different enough that designing for both adds complexity with no
+payoff.
+
+### 2.2 Decision 2 — We write the C++ runner (no existing one)
+
+There is no existing C++ runner to reuse. So `trt_runner` is a whole C++
+program we must write, doing everything `model.generate()` did for us in HF:
+
+```
+   trt_runner.cpp
+   ├─ engine load        (nvinfer1::IRuntime, deserializeCudaEngine)
+   ├─ context + buffers  (IExecutionContext, device ptrs, bindings)
+   ├─ tokenizer          (sentencepiece, load tokenizer.model)
+   ├─ KV cache state     (allocate, rotate, feed back each step)  ← hard part
+   ├─ decode loop        (enqueue → logits → argmax → feed back)
+   ├─ sampling           (greedy now; temp/top-k later = a RNG you own)
+   ├─ batching/padding   (if batch_size > 1 — THIS is where drift shows)
+   └─ I/O protocol       (read prompt+config, write token_ids)
+```
+
+**Consequence:** this surfaces a prerequisite — you can't write a TRT runner
+without something to run. So there are **two coupled sub-projects**:
+
+1. **EXPORT** (build the engine): Python weight extraction + C++ network
+   builder → serialized `.engine`
+2. **RUNNER** (drive the engine): the C++ binary above
+
+The KV-cache feedback loop is where 90% of the determinism bugs and 90% of the
+implementation effort live. HF gives you this for free; in C++ you own it.
+RoPE position tracking across steps, GQA reshape, padding masks — all yours.
+
+There's also the **export problem** upstream of the runner: getting TinyLlama
+into a TRT-buildable form. (See Decision 3 for the chosen route.)
+
+### 2.3 Decision 3 — Hand-built TRT network (no ONNX), pin algos
+
+There are two ways to get a TRT engine:
+
+```
+   PATH A (ONNX):  PyTorch model ──torch.onnx.export──▶ .onnx ──parser──▶ .engine
+   PATH B (hand):  C++ calls nvinfer1::INetworkDefinition API directly
+                    network->addMatrixMultiply(...), addSoftmax(...), ...
+                    ──builder->buildSerializedNetwork──▶ .engine
+                    (no ONNX, no parser, no torch.onnx.export)
+```
+
+We chose **Path B, hand-built, no ONNX at all**.
+
+**Why — the determinism-study argument:**
+
+```
+   With ONNX:    drift HF↔TRT could be from
+                   (a) TRT kernel math, OR
+                   (b) torch.onnx.export misrepresenting the model (rare)
+                 → (b) is a confound, but battle-tested, so rare
+
+   With hand-built: drift HF↔TRT could be from
+                     (a) TRT kernel math, OR
+                     (c) YOUR graph being subtly wrong
+                       (wrong RoPE slice, transposed weight,
+                        GQA repeat-axis mistake, off-by-one mask)
+                   → (c) is a NEW confound, COMMON during bring-up,
+                     and produces exactly the kind of token-divergence
+                     you're trying to attribute to TRT
+```
+
+The irony: a hand-built graph gives maximum transparency into what TRT
+computes, *but* introduces a new way to be wrong that looks identical to the
+phenomenon under study. **The fix is a mandatory correctness preflight** (see
+§3.2) that proves the graph matches HF layer-by-layer *before* any determinism
+run. With that preflight in place, the hand-built path becomes *cleaner* than
+ONNX: residual drift is unambiguously TRT's kernels. That's the strongest
+possible experiment.
+
+**The deeper reason we chose hand-built:** the goal isn't just "does it
+drift, yes/no" — it's **"where does TRT drift, per-layer."** A hand-built
+graph with intermediates exposed lets you localize drift to a specific op
+family ("batch size 4 introduces attention-layer drift, not MLP drift"). ONNX
+can't do that cleanly because the parser hides op choice. This single
+requirement — per-layer drift localization — is what makes hand-built win.
+
+**The reality of "by hand":** a Llama decoder step is ~45 TRT ops per block ×
+22 blocks + embedding + final norm + lm_head ≈ ~1000 layer-add calls in C++.
+RoPE is the pain point (~12 ops built from slices and trig; a single wrong
+slice index → silent numerics drift, not a crash). It's mechanical but a week
+of careful work. The good news: you build it once, serialize to an engine,
+never touch the build code again.
+
+**"Pin algos" resolves into: the engine file is the pinned artifact.** In
+plain TRT, algorithm selection happens at *build* time — the builder profiles
+tactics and picks kernels. Once you serialize the engine, those choices are
+frozen. A deserialized engine on the same GPU is deterministic for inference
+(matmul/attention kernels for inference don't use atomic reductions in a
+nondeterministic order). So "pin algos" doesn't mean a runtime flag — it
+means:
+
+```
+   BUILD ONCE  →  serialize model.engine  →  treat .engine as the pinned artifact
+                    (commit its build_config hash; rebuild only when intentionally
+                     changing build config)
+
+   "same environment repeatable" =
+       same .engine file  +  same GPU  +  same driver  +  same TRT version
+```
+
+That environment boundary is made precise in §5 (Docker).
+
+### 2.4 Decision 4 — SentencePiece C++ now, extensible later
+
+The runner needs a tokenizer. SentencePiece C++ loading TinyLlama's
+`tokenizer.model` is the only realistic choice for the Llama family. But we
+design it as an interface so future tokenizers (tiktoken, BPE variants) can
+slot in:
+
+```cpp
+   // C++
+   class Tokenizer {
+   public:
+     virtual std::vector<int> encode(const std::string& text) const = 0;
+     virtual std::string decode(const std::vector<int>& ids) const = 0;
+     virtual ~Tokenizer() = default;
+   };
+
+   class SentencePieceTokenizer : public Tokenizer { /* loads tokenizer.model */ };
+   // future: TiktokenTokenizer, BpeTokenizer, ...
+```
+
+**Consequence — tokenizer parity is now a hard preflight gate:** with HF the
+tokenizer is the tokenizer. With C++ TRT you bring your own. If the two
+tokenizers disagree on even a single token for a test prompt, every
+cross-backend comparison is meaningless and you'd blame TRT math for what's
+really a tokenizer mismatch. So the harness has a **preflight gate** that
+compares `HFBackend.tokenize(prompt) == TRTCppBackend.tokenize(prompt)` on a
+calibration set, and HALTS the matrix on any mismatch. This is spec-worthy
+because it's a hard gate, not a nice-to-have.
+
+---
+
+## 3. THE CONVERGENCE: PREFLIGHT INSTRUMENT = DRIFT INSTRUMENT
+
+This is the elegant core of the design. Two seemingly separate requirements
+turn out to be the same capability:
+
+```
+   What the correctness preflight needs:
+     • builder marks intermediate tensors as outputs (debug build flag)
+     • runner can request those intermediate tensors back
+     • harness compares HF layer-by-layer vs TRT
+
+   What per-layer drift localization needs:
+     • builder marks intermediate tensors as outputs  ← SAME
+     • runner can request those intermediate tensors back  ← SAME
+     • harness compares HF layer-by-layer vs TRT      ← SAME, but across
+                                                          runtime configs
+
+   ▶ ONE capability, two uses:
+       preflight  = run it once, gate on "matches within tol"        (correctness)
+       drift map  = run it across runtime configs, report per-layer  (the study)
+```
+
+The "build-time flag that marks intermediates as outputs" isn't a debugging
+aid — it's the **core measurement apparatus** of the determinism study. The
+spec treats intermediate-tensor extraction as a first-class capability.
+
+### 3.1 What "where does TRT drift" looks like as output
+
+```
+   Per-config repeatability (Matrix A — does it agree with itself?):
+                    run1 run2 run3 run4 run5 │ repeatable?
+   greedy·fp16·bs1   ✓    ✓    ✓    ✓    ✓  │  YES
+   greedy·fp16·bs4   ✓    ✓    ✓    ✓    ✓  │  YES
+
+   Per-layer drift vs HF reference (Matrix B — where does it diverge?):
+                    embed  norm0  qkv  rope  attn  o  norm1  mlp  ...  lm_head
+   greedy·fp16·bs1   1e-4  2e-4  3e-4 5e-4  6e-4  4e-4 2e-4  3e-4 ...  8e-4  ◄ ok
+   greedy·fp16·bs4   1e-4  2e-4  3e-4 5e-4  2e-2  4e-4 2e-4  3e-4 ...  8e-4  ◄ attn spikes!
+   greedy·bf16·bs1   1e-4  2e-2  ...                                   ◄ norm drifts first
+```
+
+The "first divergence point" column is the actual research output: *"batch
+size 4 introduces attention-layer drift, not MLP drift"* is a finding only a
+hand-built graph with intermediates exposed can produce. This is the payoff of
+every hard decision.
+
+### 3.2 The two preflight gates
+
+```
+   ┌──────────────────────────────────────────────────────────────────┐
+   │  PREFLIGHT 1: tokenizer parity                                   │
+   │                                                                  │
+   │  for prompt in calibration_prompts:                              │
+   │    hf_ids   = HFBackend.tokenize(prompt)                         │
+   │    cpp_ids  = TRTCppBackend.tokenize(prompt)                     │
+   │    assert hf_ids == cpp_ids, else HALT the matrix                │
+   │  → fails loud and early, before any generation runs              │
+   └──────────────────────────────────────────────────────────────────┘
+
+   ┌──────────────────────────────────────────────────────────────────┐
+   │  PREFLIGHT 2: graph correctness (only needed for hand-built)     │
+   │                                                                  │
+   │  for a calibration prompt:                                       │
+   │    1. HF: forward(input_ids, past_kv=None)                       │
+   │          → record logits at EVERY layer                          │
+   │             (hook q_proj out, attn out, mlp out, final logits)   │
+   │    2. TRT: run engine prefill on same input_ids                  │
+   │          → record same intermediate tensors                      │
+   │             (requires debug-build flag marking them as outputs)  │
+   │    3. compare per-layer: max|hf − trt| / max|hf|                 │
+   │       → must be < tol (e.g. 1e-3 relative for fp16)              │
+   │                                                                  │
+   │  passes → graph is faithful, any later drift is TRT's            │
+   │  fails  → graph is wrong; STOP and fix before any determinism    │
+   └──────────────────────────────────────────────────────────────────┘
+```
+
+Preflight 2 requires the builder to support a **debug mode that marks
+intermediate tensors as network outputs** (TRT lets you mark any tensor as an
+output, even internal ones). A few lines in the builder, but must be designed
+in from the start — retrofitting means rebuilding the engine.
+
+---
+
+## 4. THE ARCHITECTURE, ALL DECISIONS LOCKED
+
+### 4.1 The adapter contract (the seam that survives every fork)
+
+```
+   ┌──────────────────────────────────────────────────────────────────────┐
+   │           CONFIG (pure data): build_config + runtime_config          │
+   └──────────────────────────┬───────────────────────────────────────────┘
+                              │
+                              ▼
+   ┌──────────────────────────────────────────────────────────────────────┐
+   │        BACKEND ADAPTER (Protocol)                                    │
+   │   load(build_config) → Backend                                       │
+   │   generate(prompt, runtime_config) → GenerationResult                │
+   │   tokenize(prompt) → list[int]      (for parity preflight)           │
+   │   intermediates(prompt) → {layer_name: tensor} (for preflight+drift) │
+   │   unload()                                                           │
+   │                                                                      │
+   │   GenerationResult { token_ids: list[int], text: str,                │
+   │                       n_prompt_tokens: int }                         │
+   └──────────────────────────┬───────────────────────────────────────────┘
+                    ┌────────────┴────────────┐
+                    ▼                         ▼
+             ┌────────────┐            ┌──────────────┐
+             │ HFBackend  │            │ TRTCppBackend │
+             │ (now)      │            │ (subprocess:  │
+             │ in-process │            │  trt_runner)  │
+             │ forward    │            │ JSON IPC       │
+             │ hooks for  │            │ long-running   │
+             │ intercepts │            │  intermediates │
+             └─────┬──────┘            └───────┬───────┘
+                   │                           │
+                   └─────────────┬─────────────┘
+                                 ▼
+   ┌──────────────────────────────────────────────────────────────────────┐
+   │       COMPARATOR + REPORTER  (never touches backends)                │
+   │  token-id diff, divergence point, repeatable? bool, matrix render    │
+   └──────────────────────────────────────────────────────────────────────┘
+```
+
+The comparison layer only ever sees `GenerationResult` and intermediate
+tensors. The harness never imports anything backend-specific. That's the seam
+that keeps the harness stable.
+
+### 4.2 The build/run split (the engine is the pinned artifact)
+
+Build knobs change *which engine you have*; runtime knobs change *how you
+drive the same engine*. This isn't just tidy — it's testable. The harness can
+express "run these 12 runtime configs against engine #1 (fp16/sdpa), and these
+8 against engine #2 (bf16/sdpa), and report each block as its own matrix."
+
+```
+   BUILD axes  (changing one = a DIFFERENT engine = rebuild)   RUNTIME axes  (same engine, different row)
+   ─────────────────────────────────────────────────────────   ──────────────────────────────────────────
+   precision        fp16 / bf16 / fp32                          batch_size      1 / 2 / 4   ← the killer
+   attn_impl        sdpa / eager / flash (baked into graph)     pad_side        left / right
+   max_batch_size   (engine capacity)                          decoding        greedy / seeded-sample
+   max_seq_len      (engine capacity)                          seed            42 / 7 / ...
+   workspace_mb     (affects algo feasibility at build)         max_new_tokens  (comparison boundary)
+   debug_outputs    on / off  (different engine!)              device          (GPU id)
+   (tactics: pinned, frozen at build)
+
+   ▶ A "build config" identifies an engine. Commit the .engine + its build_config hash.
+   ▶ A "runtime config" is a row in the matrix, run against a fixed engine.
+```
+
+`debug_outputs` is a *build* axis because it changes which tensors the engine
+can emit — a debug engine and a release engine are different artifacts. You'd
+typically build both per precision/attn combo: debug for preflight + drift
+map, release for the clean repeatability matrix.
+
+### 4.3 The two sub-projects + the harness
+
+```
+   ┌──────────────────────────────────────────────────────────────────────┐
+   │  HARNESS (Python)                                                    │
+   │                                                                      │
+   │  Config { build_config, runtime_config, model_ref }                  │
+   │     │                                                                │
+   │     ▼                                                                │
+   │  Backend (Protocol): load/generate/tokenize/intermediates/unload     │
+   │     │                          │                                     │
+   │     ▼                          ▼                                     │
+   │  HFBackend                  TRTCppBackend                             │
+   │  (in-process)               (subprocess: trt_runner)                 │
+   │  • forward w/ hooks         • spawns C++ binary                      │
+   │    for intermediates        • JSON IPC                               │
+   │                              • intermediates via debug engine        │
+   │                                                                      │
+   │  Preflight gates (run before matrix):                                │
+   │    1. tokenizer parity   (HF ids == C++ SentencePiece ids)           │
+   │    2. graph correctness  (per-layer HF vs TRT, gate at tol)          │
+   │                                                                      │
+   │  Matrix executor → Reporter                                          │
+   │    Matrix A: repeatability (N runs × configs)                        │
+   │    Matrix B: per-layer drift vs HF reference                         │
+   └──────────────────────────────────────────────────────────────────────┘
+                                    │
+   ┌────────────────────────────────┴─────────────────────────────────────┐
+   │  SUB-PROJECT 1: EXPORT  (Python weight extraction + C++ builder)     │
+   │                                                                      │
+   │  Python:  read safetensors → weights.bin + layout.json               │
+   │           (flat binary, mmap-friendly; layout names every tensor)    │
+   │                                                                      │
+   │  C++:     mmap weights.bin                                           │
+   │           buildNetwork(): ~1000 layer-add calls                      │
+   │             RMSNorm, QKV proj, RoPE (from primitives), GQA reshape,  │
+   │             KV concat, attention, O proj, SwiGLU MLP, residuals      │
+   │           DEBUG flag: mark intermediates as outputs                  │
+   │           builder (pinned tactics, timing cache) → .engine           │
+   └──────────────────────────────────────────────────────────────────────┘
+                                    │
+   ┌────────────────────────────────┴─────────────────────────────────────┐
+   │  SUB-PROJECT 2: RUNNER  (C++ binary)                                 │
+   │                                                                      │
+   │  trt_runner                                                           │
+   │  ├─ load engine (long-running)                                       │
+   │  ├─ Tokenizer (interface) ── SentencePieceImpl ── (future impls)      │
+   │  ├─ prefill: prompt ids + empty past_kv → logits (+ intermediates)    │
+   │  ├─ decode:  1 token + past_kv → logits, loop                        │
+   │  ├─ KV cache manager (RoPE positions, GQA, padding masks)            │
+   │  ├─ sampler: GreedySampler (now); SeededSampler (later)              │
+   │  ├─ intermediates: emit per-layer tensors when requested             │
+   │  └─ I/O: JSON over stdin/stdout                                      │
+   └──────────────────────────────────────────────────────────────────────┘
+```
+
+### 4.4 Weight handling (Python extracts, C++ mmaps)
+
+The C++ builder reads weights via mmap, not by understanding safetensors:
+
+```
+   Python:  read safetensors (via HF) → weights.bin + layout.json
+            (flat binary, mmap-friendly; layout names every tensor and its
+             shape/dtype/offset — this is where "understand HF weight naming"
+             logic lives, in Python where it's easy)
+
+   C++:     mmap weights.bin, read layout.json, hand tensor pointers to TRT
+            addConstant layers. C++ stays dependency-light (no safetensors
+            reader in C++).
+```
+
+This keeps the "understand HF's weight naming conventions" logic in Python
+where it's easy to debug, and C++ just mmaps a dumb flat binary. The layout.json
+is the contract between the two.
+
+### 4.5 Unified prefill+decode graph (simplicity over speed)
+
+One engine graph, used for both prefill and decode, with `input_ids`,
+`past_kv`, `position_ids` as inputs. Prefill passes all prompt tokens with
+empty past_kv and positions `0..S-1`; decode passes one token with past_kv and
+position `S`. TRT-LLM optimizes prefill and decode separately for speed, but
+**for a determinism harness, simplicity beats speed** — one graph, two
+calling patterns, much less surface area for bugs. Perf is explicitly not the
+point here.
+
+### 4.6 Chat-template ownership (in the harness, not the backends)
+
+TinyLlama-Chat uses a chat template (Llama-2 style). HF applies it
+automatically; the C++ runner has no notion of it. The clean split:
+
+```
+   HARNESS owns chat-template rendering (Python, transformers' apply_chat_template)
+        ↓ sends the RENDERED string to BOTH backends
+   both backends tokenize the same raw string → parity preflight is meaningful
+   runner never sees "messages", only text → no template logic in C++
+```
+
+This keeps the runner's tokenizer responsibility purely "text → ids" and makes
+the parity gate apples-to-apples. A pinned design decision.
+
+### 4.7 New determinism axes that only exist in the plain-TRT path
+
+Several axes have no HF analogue and are genuine new finding surfaces:
+
+```
+   AXIS                    HF world        plain-TRT-C++ world         new?
+   ────────────────────    ──────────      ───────────────────────    ─────
+   algo / tactic           n/a (fixed)     TRT picks kernels per      ★ NEW
+   selection                               run unless PINNED. (We pin
+                                           via serialized engine.)
+   timing cache            n/a             affects which algo wins     ★ NEW
+                                           at build → indirect drift
+   KV cache impl           HF does it      YOU do it: layout,          ★ NEW
+                                           copy strategy, padding.
+   tokenizer               HF fast tok     sentencepiece C++ lib       ★ NEW (parity!)
+                                           with the SAME .model file.
+   build precision         n/a             fp16/fp32/int8 baked in      (≈ dtype)
+                                           at BUILD, not runtime
+   workspace size          n/a             affects algo feasibility     ★ NEW
+```
+
+The headline finding the harness can surface: *"TRT is internally repeatable
+when algorithm selection is pinned (serialized engine); with auto-selection,
+two cold runs of the same engine would diverge."* Since we serialize, we're
+on the stable side — but the design makes this explicit.
+
+---
+
+## 5. DOCKER IS THE ENVIRONMENT BOUNDARY
+
+### 5.1 Why Docker is load-bearing, not just convenient
+
+The "same environment repeatable" boundary is:
+
+```
+   same .engine  +  same GPU  +  same driver  +  same TRT version
+```
+
+The last three are exactly what a pinned Docker image gives you:
+
+```
+   THE PINNED ENVIRONMENT =
+     pinned Docker image  (TRT 11.1.0.106, CUDA 13.3, OS)
+   + serialized .engine   (frozen tactics, frozen build cfg)
+   + host GPU + driver    (the one physical variable)
+```
+
+Container restarts don't threaten repeatability — they're a *test* of it.
+"Run the same matrix in a fresh container, get the same per-layer drift" is a
+stronger claim than "same process twice." Docker turns the environment
+boundary from something you carefully reproduce into something you
+version-control.
+
+**The container image hash + engine hash together ARE the reproducibility
+identifier.** Both are logged in every report (env.json). Without this, a
+repeatable result isn't reproducible by anyone else.
+
+### 5.2 Reference sample: ~/puffer/third/trt-dynamic-reshape-sample
+
+A clean, minimal pattern we adapt: single CUDA+TRT image, `build.sh` /
+`launch.sh`, mount the project, build the C++ binary *inside* the container,
+run it interactively. Key files studied:
+
+- `docker/Dockerfile` — `nvidia/cuda:${CUDA_VERSION}-devel-ubuntu22.04` base,
+  TensorRT 11.1.0.106 installed from NVIDIA tar.zst, cmake 3.31.
+- `docker/build.sh` — `docker build` with `--build-arg uid/gid/CUDA_VERSION`.
+- `docker/launch.sh` — `docker run --gpus all -v <project>:/workspace/...`.
+- `CMakeLists.txt` — `find_library(nvinfer)`, imported targets, nlohmann/json
+  via FetchContent. Pattern reused directly.
+
+### 5.3 What changes vs the reference sample
+
+```
+   REFERENCE (pure C++)              HARNESS (Python + C++ subprocess)
+   ────────────────────              ────────────────────────────────
+   image: CUDA + TRT + cmake         image: CUDA + TRT + cmake
+                                     + Python + torch + transformers
+                                     + safetensors + sentencepiece (py)
+                                     + libsentencepiece-dev (C++)
+                                     (heavier image, ~7-9GB)
+
+   entry: ./binary                   entry: python -m harness.run
+                                     (which spawns ./trt_runner)
+
+   one binary                        TWO C++ binaries:
+                                     • build_engine  (offline, makes .engine)
+                                     • trt_runner    (online, subprocess)
+```
+
+### 5.4 The Dockerfile, layered on the reference
+
+```
+   LAYER 1 (from reference):  nvidia/cuda:13.3-devel-ubuntu22.04
+   LAYER 2 (from reference):  apt deps (wget, git, cmake, zstd…)
+   LAYER 3 (from reference):  TensorRT 11.1.0.106 libs + headers
+   LAYER 4 (from reference):  cmake 3.31
+   ──── everything above is the reference sample's Dockerfile ────
+   LAYER 5 (NEW):  Python 3.11 + pip
+   LAYER 6 (NEW):  torch (CUDA-matched), transformers, safetensors,
+                   sentencepiece (Python), numpy, pyyaml
+   LAYER 7 (NEW):  libsentencepiece-dev (C++ headers + lib, for the runner)
+```
+
+Two SentencePiece installs, on purpose: the Python `sentencepiece` package
+(HF's fast tokenizer uses it under the hood for Llama) and the C++
+`libsentencepiece-dev` (the runner links it). They load the *same*
+`tokenizer.model` file — the whole basis of the parity preflight. **Both
+versions are pinned in the Dockerfile** so a SentencePiece version skew
+doesn't itself become a parity confound.
+
+Single image (confirmed decision). The ML-stack layer adds ~4-5GB; acceptable
+for a research harness.
+
+### 5.5 Volume + directory layout
+
+```
+   HOST                                CONTAINER (/workspace/transformers_tinyllama)
+   ────                                ────────────────────────────────────────────
+   ~/.../transformers_tinyllama/  ──▶  /workspace/transformers_tinyllama/
+     docker/                              docker/
+       Dockerfile, build.sh, launch.sh,    ...
+       build_cpp.sh   (cmake+make, inside)
+     cpp/                               cpp/
+       CMakeLists.txt                    CMakeLists.txt
+       builder/  (build_engine.cpp)      builder/
+       runner/  (trt_runner.cpp)         runner/
+       tokenizer/ (SentencePiece impl)   tokenizer/
+     build/   (gitignored)             build/
+       out/build_engine, out/trt_runner  out/...
+     export/                            export/
+       extract_weights.py                ...
+     harness/                           harness/
+       run.py, config.py, paths.py,      ...
+       backends/{hf,trt_cpp}.py
+     configs/                           configs/
+       models.yaml, build/*.toml,        ...
+       matrix/*.toml
+     engines/   (gitignored, volume)   engines/
+       tinyllama_fp16_sdpa.engine        ...
+       tinyllama_fp16_sdpa.build.json    ...build.json (build_config hash)
+     reports/   (gitignored)            reports/<timestamp>/
+
+   ~/.cache/huggingface  ──mount──▶  /root/.cache/huggingface
+                                     (TinyLlama weights persist, no re-download)
+```
+
+Engines are **mount-only, gitignored**, identified by `build.json` (which IS
+committed and lets you rebuild deterministically). A TinyLlama fp16 engine is
+~2GB — too big for git. The `build.json` records enough to rebuild
+byte-identically given the same image + GPU.
+
+### 5.6 End-to-end runtime flow
+
+```
+   1. BUILD IMAGE (one-time, or when TRT/CUDA bump)
+      $ docker/build.sh
+
+   2. LAUNCH CONTAINER (every work session)
+      $ docker/launch.sh
+        → mounts project + HF cache, --gpus all, sets env vars, drops to shell
+
+   3. BUILD C++ (inside container, when cpp/ changes)
+      $ docker/build_cpp.sh
+        → cmake -B build && make -j → build/out/{build_engine,trt_runner}
+
+   4. EXTRACT WEIGHTS (when model or layout changes)
+      $ python -m export.extract_weights --model tinyllama-chat-1.1b
+        → engines/weights.bin + engines/layout.json
+
+   5. BUILD ENGINE (one-time per build_config — the pinned artifact)
+      $ build/out/build_engine --weights engines/weights.bin \
+            --layout engines/layout.json --config configs/build/fp16_sdpa.toml \
+            --debug-outputs --out engines/tinyllama_fp16_sdpa.engine
+        → writes .engine + .build.json (TRT version, GPU, tactics hash)
+
+   6. RUN HARNESS (the actual study)
+      $ python -m harness.run --matrix configs/matrix/greedy_fp16.toml \
+            --report reports/<timestamp>/
+        → preflight 1: tokenizer parity
+        → preflight 2: graph correctness
+        → matrix A: N runs × runtime configs, repeatable?
+        → matrix B: per-layer drift vs HF reference
+        → reports/<timestamp>/{matrix_a.txt, matrix_b.txt, results.json, env.json}
+```
+
+### 5.7 Host-runnable without Docker (confirmed decision)
+
+The harness must run on a host that already has TRT, not only in Docker. The
+pattern: **env vars with cwd-fallbacks, no Docker detection.** Docker sets
+them in `launch.sh`; host users set them or rely on defaults. No
+`if in_docker:` branches anywhere.
+
+```
+   harness/paths.py  (single source of truth, env-overridable)
+     PROJECT_ROOT  = env TRANSFORMERS_TINYLLAMA_ROOT  or cwd-of-harness
+     TRT_RUNNER    = env TRT_RUNNER_BIN  or PROJECT_ROOT/build/out/trt_runner
+     BUILD_ENGINE  = env BUILD_ENGINE_BIN  or PROJECT_ROOT/build/out/build_engine
+     ENGINES_DIR   = env TT_ENGINES_DIR  or PROJECT_ROOT/engines
+     HF_HOME       = env HF_HOME  or ~/.cache/huggingface
+     WEIGHTS       = config-driven (layout.json path in build_config)
+
+   ▶ Docker launch.sh sets these explicitly:
+        -e TRANSFORMERS_TINYLLAMA_ROOT=/workspace/transformers_tinyllama
+        -e TT_ENGINES_DIR=/workspace/transformers_tinyllama/engines
+        -e HF_HOME=/root/.cache/huggingface
+   ▶ Host run: user sets them or relies on cwd defaults — same code path
+```
+
+The C++ binaries' locations are also env-resolved when the Python harness
+spawns `trt_runner` (the Backend adapter reads `TRT_RUNNER` from env rather
+than assuming a path). Same principle, applied to the subprocess spawn.
+
+### 5.8 env.json — a first-class report artifact (confirmed)
+
+Every report includes `env.json`, the "same environment" receipt:
+
+```
+   env.json = {
+     image_hash, engine_hash, build_config_hash,
+     nvidia-smi (GPU model, driver, CUDA runtime),
+     TRT version, CUDA version, Python/torch/transformers versions,
+     SentencePiece versions (both Python and C++),
+     timestamp, git_sha of this project
+   }
+```
+
+Without it, a repeatable result isn't reproducible by anyone else. It's a
+spec requirement, not a nice-to-have.
+
+---
+
+## 6. THE pca METADATA — A ROSSETTA STONE FOR THE BUILDER
+
+### 6.1 What's in ~/puffer/fourth/transformers/pca
+
+A clone of the HuggingFace transformers repo lives at
+`~/puffer/fourth/transformers`. Inside it, `pca/` holds metadata generated by
+the pseudo-code-agent skill:
+
+```
+   ~/puffer/fourth/transformers/pca/
+   ├── config.yaml      pca's own config (template/schema for the annotation tool)
+   ├── manifest.yaml    registry: which files are annotated, their symbols,
+   │                    pseudo anchors, hashes, mode (discover vs auto)
+   ├── annotated/       the actual modeling_llama.py with @pca markers
+   │                    (PURPOSE/DEPENDS_ON/BEHAVIOR/INVARIANTS/EDGE_CASES
+   │                     per function — 240 markers)
+   ├── pseudo/          human-readable step-by-step behavior, one ## section
+   │                    per function (20 sections, the full Llama architecture)
+   ├── specs/           per-file spec distilled into requirements + scenarios
+   └── logs/            annotation provenance
+```
+
+`modeling_llama.py` is `mode: auto` (fully pseudo-coded). The other 4 files
+(config, tokenization, __init__, convert script) are `lastOp: discover`
+(annotated only, no pseudo). modeling_llama is the rich one — and it's the one
+the builder needs most.
+
+### 6.2 The 20 pseudo-code sections map to TRT builder targets
+
+```
+   PSEUDO SECTION              →  TRT LAYER-BUILDING TARGET
+   ────────────────                ──────────────────────────
+   LlamaRMSNorm.forward        →  reduce + rsqrt + mul (the ~6-op norm)
+   LlamaRotaryEmbedding.*      →  inv_freq constants + cos/sin tables
+   rotate_half                 →  slice + neg + concat
+   apply_rotary_pos_emb        →  the rotation apply (q*cos + rot(q)*sin)
+   LlamaMLP.forward            →  SwiGLU: silu(gate)*up, then down proj
+   repeat_kv                   →  GQA reshape/repeat (the n_kv < n_q case)
+   eager_attention_forward     →  QK^T/sqrt(d) + causal mask + softmax + @V
+   LlamaAttention.forward      →  q/k/v/o proj + rope + attention
+   LlamaDecoderLayer.forward   →  the residual pre-norm block structure
+   LlamaModel.forward          →  embed + N blocks + final norm
+   LlamaForCausalLM.forward    →  lm_head + logits
+```
+
+### 6.3 Three distinct uses in the design
+
+**USE 1 — BUILDER AUTHORING (offline, human-in-the-loop):** the pseudo-code is
+the SPEC the hand-built TRT graph must satisfy. When writing `buildNetwork()`
+in C++, each block of layer-add calls is a translation of one `##` section.
+The annotated source (`@pca BEHAVIOR`) is the precise per-line reference when
+the pseudo-code leaves a detail ambiguous. This is what makes the hand-built
+path tractable: you're not reverse-engineering PyTorch, you're implementing a
+stated spec.
+
+**USE 2 — PREFLIGHT PROBE-POINT DISCOVERY (runtime, harness reads):**
+`manifest.yaml` lists the symbols (`LlamaRMSNorm.forward`,
+`LlamaAttention.forward`, `LlamaMLP.forward`, etc.). These ARE the
+intermediate-tensor probe points for the graph-correctness preflight and the
+per-layer drift map. The harness reads the manifest to know WHICH layers to
+compare and WHERE to hook HF (symbol → source line → forward hook). The
+probe-point list is model-derived, not hand-maintained.
+
+**USE 3 — ARCHITECTURE DISPATCH (runtime, harness):** `manifest.yaml`
+capability names (`llama-modeling`, `llama-configuration`, `llama-tokenization`)
+tell the harness which builder + which HF module + which tokenizer family to
+use. A future model (say mistral) with its own pca directory dispatches to a
+different builder. The capability name is the architecture key.
+
+Use 2 is the subtle win: the pca manifest *automates* the part of the
+preflight that would otherwise be hand-wired (the list of layers to probe).
+The drift map's probe points come from the model's own documented symbol
+structure, not from a hardcoded list that'd drift from the model.
+
+### 6.4 The model-reference config file
+
+A third config kind, alongside build_config and runtime_config. It's neither —
+it's a **model reference config**: "which model are we studying, where's its
+source, where's its metadata." Project-level, not per-engine or per-run.
+
+```yaml
+   # configs/models.yaml — project-level, one file, lists every model
+
+   # ─── defaults (apply to all models unless overridden) ───────────────
+   defaults:
+     # Local clone of the HuggingFace transformers repo. Used as:
+     #   - reference source for the hand-built builder
+     #   - the HF backend's implementation (if running from source)
+     # Overridable per-model or via env var TT_TRANSFORMERS_REPO.
+     transformers_repo: ~/puffer/fourth/transformers
+
+     # Subdirectory (relative to transformers_repo, or absolute) holding
+     # pca metadata: annotated/, pseudo/, specs/, manifest.yaml, config.yaml.
+     # Convention: "pca". Override via env TT_PCA_DIR for non-standard layouts.
+     pca_subdir: pca
+
+   # ─── model registry ──────────────────────────────────────────────────
+   models:
+     tinyllama-chat-1.1b:
+       hf_id: TinyLlama/TinyLlama-1.1B-Chat-v1.0
+       architecture: llama          # dispatches to the Llama TRT builder
+       # pca capability names to load (from manifest.yaml) — these define
+       # the probe-point set for preflight + drift map.
+       capabilities:
+         - llama-modeling
+         - llama-configuration
+         - llama-tokenization
+       # optional per-model overrides of the defaults:
+       # transformers_repo: /some/other/clone
+       # pca_dir: /absolute/path/to/pca
+
+     # future example, shows the extension point:
+     # mistral-7b:
+     #   hf_id: mistralai/Mistral-7B-v0.3
+     #   architecture: mistral
+     #   capabilities: [mistral-modeling, ...]
+```
+
+Path resolution extends the §5.7 pattern:
+
+```
+   harness/paths.py (extended)
+     TRANSFORMERS_REPO = env TT_TRANSFORMERS_REPO
+                        or models.yaml[defaults][transformers_repo]
+     PCA_DIR           = env TT_PCA_DIR
+                        or (TRANSFORMERS_REPO / models.yaml[defaults][pca_subdir])
+                        or models.yaml[models][<name>][pca_dir]  (absolute override)
+
+   resolved locations (per model, derived, not configured):
+     <TRANSFORMERS_REPO>/src/transformers/models/llama/modeling_llama.py   ← source
+     <PCA_DIR>/manifest.yaml                                               ← probe points
+     <PCA_DIR>/pseudo/src/transformers/models/llama/modeling_llama.md      ← builder spec
+     <PCA_DIR>/annotated/src/transformers/models/llama/modeling_llama.py   ← line-level ref
+     <PCA_DIR>/specs/src/transformers/models/llama/modeling_llama.md       ← requirements
+```
+
+Convention: paths inside `pca/` mirror the repo's source layout
+(`pca/pseudo/src/transformers/models/llama/...`). So given a model's
+`architecture: llama`, the harness knows to look under `models/llama/` in both
+the repo and the pca tree. The architecture name is the join key everywhere.
+
+### 6.5 A note on the tokenization file's annotation state
+
+`tokenization_llama.py` is `lastOp: discover` (annotated, no pseudo), while
+`modeling_llama.py` is `mode: auto` (fully pseudo-coded). For the builder,
+modeling_llama is what matters and it's done. Does the tokenization
+discovery-only state matter? Less than it sounds: the runner uses SentencePiece
+loading `tokenizer.model`, not a reimplementation of HF's tokenizer Python.
+The pca annotation on tokenization_llama is useful for understanding HF's
+BPE/SentencePiece wrapping (and thus the parity preflight), but the runner's
+tokenizer is a direct SentencePiece C++ call, not a port of the Python.
+
+**Design note:** pseudo-code for modeling is the authoring spec; tokenization
+annotation is reference-only. No blocker.
+
+---
+
+## 7. SPEC ORGANIZATION
+
+The OpenSpec change will be structured as **one change, four capabilities**
+(plus the harness itself):
+
+| Artifact | Content |
+|---|---|
+| `proposal.md` | Goal: determinism harness for TinyLlama inference, C++ TRT backend, same-env repeatability. Scope: HF + hand-built TRT-C++ backends, TinyLlama-1.1B-Chat first. Out of scope: TRT-LLM, ONNX, perf, cross-env. |
+| `design.md` | The adapter Protocol, build/run split, engine-as-pinned-artifact, preflight-is-drift-instrument convergence, unified export graph, KV-cache loop in C++, tokenizer interface, parity gate, IPC protocol, Docker-as-environment-boundary, path-resolution-for-host-runnability, chat-template-ownership, pca metadata's three uses, model-reference config. |
+| `specs/export-pipeline/spec.md` | Python safetensors→weights.bin+layout.json; C++ mmap; hand-built `INetworkDefinition`; no ONNX; debug-build intermediate-outputs flag; pinned tactics + timing cache; serialized engine = the pinned artifact; build.json records build_config (committed, rebuildable). Builder authored against pca pseudo-code as its spec. |
+| `specs/trt-cpp-runner/spec.md` | C++ binary; Tokenizer interface + SentencePiece impl; unified prefill/decode via single engine; KV-cache loop; greedy sampler; intermediate-tensor extraction; JSON IPC; long-running subprocess. |
+| `specs/determinism-harness/spec.md` | build/run config split; model-reference config (models.yaml); path resolution (env-overridable, host-runnable); Backend Protocol with `intermediates()`; HF + TRTCpp adapters; two preflight gates (tokenizer parity, graph correctness); matrix executor; per-layer drift reporter (Matrix A + B); chat-template applied in harness; env.json receipt; probe-points derived from pca manifest. |
+| `specs/runtime-environment/spec.md` | Pinned Docker image (CUDA+TRT+cmake from reference + Python ML + both SentencePiece installs); `build.sh`/`launch.sh`/`build_cpp.sh`; volume layout (project + HF cache + engines); engines mount-only, gitignored, rebuilt from build.json; env.json = image hash + engine hash + nvidia-smi + versions = reproducibility ID. |
+| `tasks.md` | Phased (see §8). |
+
+The two preflight gates and the `intermediates()` method on the Backend
+Protocol are the new design elements that crystallized in this conversation —
+they're the load-bearing parts that make the study rigorous.
+
+---
+
+## 8. TASK PHASING
+
+```
+   Phase 0   Docker image + build_cpp.sh + hello-world TRT binary
+             (proves the container + GPU + TRT stack; adapts the reference sample)
+             ALSO: prove host-run path by setting env vars outside Docker
+
+   Phase 1   HFBackend + harness skeleton + Matrix A on HF-only
+             (proves the harness, establishes the HF reference baseline)
+             + configs/models.yaml + path resolution + pca manifest loading
+
+   Phase 2   Weight extraction (Python safetensors → weights.bin + layout.json)
+
+   Phase 3   C++ network builder (hand-built, debug-outputs flag)
+             START by reading pca/pseudo/.../modeling_llama.md, translate each
+             ## section to TRT layer-add calls; cross-check against annotated
+             source for ambiguous details.
+             + graph-correctness preflight (gate at tol, per-layer)
+             → first .engine
+
+   Phase 4   C++ runner: tokenizer, prefill/decode, KV cache, greedy, IPC
+             + tokenizer-parity preflight
+             → TRTCppBackend online, Matrix A on TRT
+
+   Phase 5   Matrix B (per-layer drift reporter) + env.json receipt
+             → full study online
+
+   Phase 6   Turn runtime axes (batch_size, dtype-via-rebuild, pad_side,
+             decoding, seed), record drift findings
+             → the actual research output
+```
+
+Phases 0–1 give a working harness on HF alone before any C++ exists. Phase 3
+is the long pole (hand-built network). Each phase produces a demonstrable
+result before the next starts.
+
+---
+
+## 9. OPEN THREADS (left for implementation time)
+
+These were raised but not locked — they're decisions for the apply phase, not
+the design:
+
+- **Calibration prompts:** fixed synthetic strings, real chat-formatted
+  prompts (TinyLlama-Chat uses Llama-2 chat template), or a mix? Chat-template
+  application is itself a place HF and C++ can diverge — resolved by applying
+  the chat template in the harness before sending raw text to both backends
+  (§4.6). The specific prompt set is an implementation choice.
+- **Run count N per config:** 2 is the minimum "is it repeatable" test; 5+
+  catches flakiness. With a pinned engine, 3 probably suffices and halves
+  runtime. For a 1.1B model on one box this is cheap — 5 is fine. Pin in
+  matrix config.
+- **Termination:** generate to fixed `max_new_tokens`, or until EOS? Fixed-
+  length makes comparison trivial but artificial; until-EOS is realistic but
+  two runs can hit EOS at different positions (itself a determinism signal).
+  Lean: until-EOS, capped at max_new_tokens, treat "EOS position differs" as
+  a finding.
+- **HF as permanent Matrix-B reference, or just during bring-up?** I.e. is
+  "drift vs HF" a permanent report or scaffolding dropped once C++ is trusted?
+  Suggest: permanent — it's the whole point of the study.
+
+---
+
+## 10. WHAT THIS PROJECT IS — AND ISN'T
+
+**Is:** a determinism study. "Is my inference setup repeatable, and where does
+TRT drift vs HF, per-layer?" The deliverable is a matrix + a per-layer drift
+map + an env.json receipt, reproducible from a pinned Docker image + a
+serialized engine.
+
+**Isn't:** a fast inference engine, a production deployment, a TensorRT-LLM
+replacement, an ONNX-based pipeline, a cross-environment portability claim, or
+a performance benchmark. Every "isn't" here is an explicit out-of-scope
+decision documented above.
+
+The hand-built C++ TRT path is months of work. The payoff is the cleanest
+possible determinism experiment: a graph proven faithful layer-by-layer, with
+a pinned environment, where any residual drift is unambiguously attributable
+to TRT's kernels — and localized to the specific op family responsible. That's
+a real research result, and it's the reason every hard decision points the
+same direction.
+
+---
+
+*Captured during explore mode, prior to the OpenSpec change proposal.
+This document is the story; the OpenSpec artifacts are the spec.*
