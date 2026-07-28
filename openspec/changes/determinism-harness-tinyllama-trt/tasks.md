@@ -10,24 +10,24 @@
 
 ## 2. Harness skeleton + HFBackend + Matrix A on HF-only (Phase 1)
 
-- [ ] 2.1 Create `harness/paths.py` (env-overridable path resolution: `TRANSFORMERS_TINYLLAMA_ROOT`, `TRT_RUNNER_BIN`, `BUILD_ENGINE_BIN`, `TT_ENGINES_DIR`, `HF_HOME`, `TT_TRANSFORMERS_REPO`, `TT_PCA_DIR` with cwd fallbacks; no `if in_docker:` branches)
-- [ ] 2.2 Create `configs/models.yaml` with the `tinyllama-chat-1.1b` entry (`hf_id`, `architecture: llama`, `capabilities: [llama-modeling, llama-configuration, llama-tokenization]`, defaults `transformers_repo` + `pca_subdir: pca`)
-- [ ] 2.3 Create `harness/config.py` (load `models.yaml`; `Config = {build_config, runtime_config, model_ref}`; build/run axis definitions)
-- [ ] 2.4 Implement `harness/backends/base.py` (`Backend` Protocol: `load`, `generate`, `tokenize`, `intermediates`, `unload`; `GenerationResult` dataclass)
-- [ ] 2.5 Implement `harness/backends/hf.py` (`HFBackend`: `transformers.from_pretrained` with `attn_implementation`/`torch_dtype`; `generate` via `model.generate`; `intermediates` via forward hooks registered at pca-manifest source-line anchors)
-- [ ] 2.6 Implement pca manifest loading (`harness/pca.py`: read `<PCA_DIR>/manifest.yaml`, resolve probe-point symbols + source-line anchors for the configured capabilities)
-- [ ] 2.7 Implement `harness/preflight.py` tokenizer-parity gate skeleton (HF-only for now; TRT side stubbed to return HF ids so it passes)
-- [ ] 2.8 Implement `harness/matrix.py` (Matrix A executor: N runs × runtime configs, collect token ids, compute `repeatable?`)
-- [ ] 2.9 Implement `harness/reporter.py` (terminal matrix + JSON artifact; `matrix_a.txt`, `results.json`)
-- [ ] 2.10 Implement `harness/run.py` entrypoint (`python -m harness.run --matrix <toml> --report <dir>`; orchestrates preflight → matrix → reporter)
-- [ ] 2.11 Create `configs/matrix/greedy_fp16.toml` (one runtime config: greedy, batch 1, fp16, sdpa; N=5) and run it HF-only → confirms Matrix A baseline is repeatable
-- [ ] 2.12 Generate a first `env.json` receipt (image hash, nvidia-smi, library versions, git sha, timestamp)
+- [x] 2.1 Create `harness/paths.py` (env-overridable path resolution: `TRANSFORMERS_TINYLLAMA_ROOT`, `TRT_RUNNER_BIN`, `BUILD_ENGINE_BIN`, `TT_ENGINES_DIR`, `HF_HOME`, `TT_TRANSFORMERS_REPO`, `TT_PCA_DIR` with cwd fallbacks; no `if in_docker:` branches)
+- [x] 2.2 Create `configs/models.yaml` with the `tinyllama-chat-1.1b` entry (`hf_id`, `architecture: llama`, `capabilities: [llama-modeling, llama-configuration, llama-tokenization]`, defaults `transformers_repo` + `pca_subdir: pca`)
+- [x] 2.3 Create `harness/config.py` (load `models.yaml`; `Config = {build_config, runtime_config, model_ref}`; build/run axis definitions)
+- [x] 2.4 Implement `harness/backends/base.py` (`Backend` Protocol: `load`, `generate`, `tokenize`, `intermediates`, `unload`; `GenerationResult` dataclass)
+- [x] 2.5 Implement `harness/backends/hf.py` (`HFBackend`: `transformers.from_pretrained` with `attn_implementation`/`torch_dtype`; `generate` via `model.generate`; `intermediates` via forward hooks registered at pca-manifest source-line anchors)
+- [x] 2.6 Implement pca manifest loading (`harness/pca.py`: read `<PCA_DIR>/manifest.yaml`, resolve probe-point symbols + source-line anchors for the configured capabilities)
+- [x] 2.7 Implement `harness/preflight.py` tokenizer-parity gate skeleton (HF-only for now; TRT side stubbed to return HF ids so it passes)
+- [x] 2.8 Implement `harness/matrix.py` (Matrix A executor: N runs × runtime configs, collect token ids, compute `repeatable?`)
+- [x] 2.9 Implement `harness/reporter.py` (terminal matrix + JSON artifact; `matrix_a.txt`, `results.json`)
+- [x] 2.10 Implement `harness/run.py` entrypoint (`python -m harness.run --matrix <toml> --report <dir>`; orchestrates preflight → matrix → reporter)
+- [x] 2.11 Create `configs/matrix/greedy_fp16.yaml` and run it HF-only → confirms Matrix A baseline is repeatable
+- [x] 2.12 Generate a first `env.json` receipt (image hash, nvidia-smi, library versions, git sha, timestamp)
 
 ## 3. Weight extraction (Phase 2)
 
-- [ ] 3.1 Create `export/extract_weights.py` (read TinyLlama safetensors via HuggingFace; write flat `weights.bin` + `layout.json` to `TT_ENGINES_DIR`)
-- [ ] 3.2 Define `layout.json` schema (per-tensor: name, shape, dtype, byte offset; matches the Llama weight names from the HF checkpoint)
-- [ ] 3.3 Run extraction for TinyLlama-1.1B-Chat → verify `weights.bin` + `layout.json` are produced and every tensor is accounted for
+- [x] 3.1 Create `export/extract_weights.py` (read TinyLlama safetensors via HuggingFace; write flat `weights.bin` + `layout.json` to `TT_ENGINES_DIR`)
+- [x] 3.2 Define `layout.json` schema (per-tensor: name, shape, dtype, byte offset; matches the Llama weight names from the HF checkpoint)
+- [x] 3.3 Run extraction for TinyLlama-1.1B-Chat → verify `weights.bin` + `layout.json` are produced and every tensor is accounted for
 
 ## 4. C++ network builder (Phase 3)
 
