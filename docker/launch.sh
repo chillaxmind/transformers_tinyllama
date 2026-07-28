@@ -7,19 +7,32 @@ arg_tag=transformers-tinyllama
 arg_gpus=all
 arg_help=0
 
-while [[ "$#" -gt 0 ]]; do case $1 in
-  --tag) arg_tag="$2"; shift;;
-  --gpus) arg_gpus="$2"; shift;;
-  -h|--help) arg_help=1;;
-  *) echo "Unknown parameter: $1"; echo "For help: $0 --help"; exit 1;;
-esac; shift; done
+while [[ "$#" -gt 0 ]]; do
+	case $1 in
+	--tag)
+		arg_tag="$2"
+		shift
+		;;
+	--gpus)
+		arg_gpus="$2"
+		shift
+		;;
+	-h | --help) arg_help=1 ;;
+	*)
+		echo "Unknown parameter: $1"
+		echo "For help: $0 --help"
+		exit 1
+		;;
+	esac
+	shift
+done
 
 if [ "$arg_help" -eq 1 ]; then
-    echo "Usage: $0 [options]"
-    echo " --help or -h     : Print this help menu."
-    echo " --tag  <image>   : Image to launch (default: transformers-tinyllama)."
-    echo " --gpus <spec>    : GPUs visible ('all' or 'none')."
-    exit 0
+	echo "Usage: $0 [options]"
+	echo " --help or -h     : Print this help menu."
+	echo " --tag  <image>   : Image to launch (default: transformers-tinyllama)."
+	echo " --gpus <spec>    : GPUs visible ('all' or 'none')."
+	exit 0
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,8 +48,8 @@ mkdir -p "$HF_CACHE_HOST"
 # Default to ~/puffer/fourth/transformers; override with TRANSFORMERS_REPO_HOST.
 TRANSFORMERS_REPO_HOST="${TRANSFORMERS_REPO_HOST:-$HOME/puffer/fourth/transformers}"
 if [ ! -d "$TRANSFORMERS_REPO_HOST" ]; then
-    echo "WARNING: transformers repo not found at $TRANSFORMERS_REPO_HOST"
-    echo "         set TRANSFORMERS_REPO_HOST or the harness pca loader will fail."
+	echo "WARNING: transformers repo not found at $TRANSFORMERS_REPO_HOST"
+	echo "         set TRANSFORMERS_REPO_HOST or the harness pca loader will fail."
 fi
 
 # Path env vars consumed by harness/paths.py — no Docker detection in code.
@@ -44,7 +57,7 @@ fi
 # container so the host and container behave identically.
 extra_args=""
 if [ "$arg_gpus" != "none" ]; then
-    extra_args="$extra_args --gpus $arg_gpus"
+	extra_args="$extra_args --gpus $arg_gpus"
 fi
 
 docker_args="$extra_args \

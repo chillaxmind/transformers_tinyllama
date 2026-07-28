@@ -84,7 +84,13 @@ endfunction()
 tt_add_executable(hello_trt SOURCES hello/hello_trt.cpp)
 
 # --- build_engine: hand-built TRT network builder (Phase 3) ------------------
-tt_add_executable(build_engine SOURCES builder/build_engine.cpp)
+tt_add_executable(build_engine
+    SOURCES
+        builder/build_engine.cpp
+        builder/build_config.cpp
+        builder/weights.cpp
+        builder/network_builder.cpp
+)
 
 # --- trt_runner: online runner driving a serialized engine (Phase 4) ---------
 tt_add_executable(trt_runner

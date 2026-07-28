@@ -6,6 +6,7 @@ stdin/stdout. See trt-cpp-runner spec and determinism-harness spec.
 Phase 4 fills in the real runner. This module is written now so the harness
 shape is complete; the runner binary is a stub until Phase 4.
 """
+
 from __future__ import annotations
 
 import json
@@ -17,8 +18,14 @@ from .base import GenerationResult, IntermediateResult
 
 
 class TRTCppBackend:
-    def __init__(self, model: ModelRef, build: BuildConfig, engine_path: str,
-                 tokenizer_model_path: str, device: int = 0):
+    def __init__(
+        self,
+        model: ModelRef,
+        build: BuildConfig,
+        engine_path: str,
+        tokenizer_model_path: str,
+        device: int = 0,
+    ):
         self.model_ref = model
         self.build = build
         self.engine_path = engine_path
@@ -29,13 +36,19 @@ class TRTCppBackend:
     def load(self) -> None:
         cmd = [
             str(TRT_RUNNER),
-            "--engine", self.engine_path,
-            "--tokenizer-model", self.tokenizer_model_path,
-            "--device", str(self.device),
+            "--engine",
+            self.engine_path,
+            "--tokenizer-model",
+            self.tokenizer_model_path,
+            "--device",
+            str(self.device),
         ]
         self._proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            text=True, bufsize=1,
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
         )
 
     def _request(self, obj: dict) -> dict:
@@ -58,12 +71,14 @@ class TRTCppBackend:
 
     def generate(self, prompt_text: str, max_new_tokens: int) -> GenerationResult:
         # The runner tokenizes the prompt itself (it owns the tokenizer).
-        resp = self._request({
-            "cmd": "generate",
-            "text": prompt_text,
-            "max_new": max_new_tokens,
-            "decoding": "greedy",
-        })
+        resp = self._request(
+            {
+                "cmd": "generate",
+                "text": prompt_text,
+                "max_new": max_new_tokens,
+                "decoding": "greedy",
+            }
+        )
         if "error" in resp:
             raise RuntimeError(f"trt_runner generate: {resp['error']}")
         try:
@@ -80,7 +95,9 @@ class TRTCppBackend:
         resp = self._request({"cmd": "intermediates", "text": prompt_text})
         if "error" in resp:
             raise RuntimeError(f"trt_runner intermediates: {resp['error']}")
-        layers = {layer["name"]: list(layer["values"]) for layer in resp.get("layers", [])}
+        layers = {
+            layer["name"]: list(layer["values"]) for layer in resp.get("layers", [])
+        }
         return IntermediateResult(layers=layers)
 
     def unload(self) -> None:

@@ -7,6 +7,7 @@ cwd defaults. Same code path in both environments.
 
 See runtime-environment spec, "Host-runnable without Docker" requirement.
 """
+
 from __future__ import annotations
 
 import os
@@ -25,9 +26,7 @@ PROJECT_ROOT = _env_path(
 )
 
 # C++ binaries produced by docker/build_cpp.sh.
-TRT_RUNNER = _env_path(
-    "TRT_RUNNER_BIN", PROJECT_ROOT / "build" / "out" / "trt_runner"
-)
+TRT_RUNNER = _env_path("TRT_RUNNER_BIN", PROJECT_ROOT / "build" / "out" / "trt_runner")
 BUILD_ENGINE = _env_path(
     "BUILD_ENGINE_BIN", PROJECT_ROOT / "build" / "out" / "build_engine"
 )

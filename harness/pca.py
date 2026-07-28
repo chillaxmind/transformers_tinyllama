@@ -7,6 +7,7 @@ anchors. These are the intermediate-tensor probe points used by both preflight
 gates and the per-layer drift map. The harness reads them rather than
 hardcoding, so the probe set is always model-derived.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -19,10 +20,12 @@ from .config import ModelRef
 
 @dataclass
 class ProbePoint:
-    symbol: str          # e.g. "LlamaAttention.forward"
-    source_file: str     # repo-relative, e.g. src/transformers/models/llama/modeling_llama.py
+    symbol: str  # e.g. "LlamaAttention.forward"
+    source_file: (
+        str  # repo-relative, e.g. src/transformers/models/llama/modeling_llama.py
+    )
     pseudo_anchor: str | None  # e.g. "## LlamaAttention.forward"
-    marker_line: int | None    # source line of the @pca marker
+    marker_line: int | None  # source line of the @pca marker
 
 
 def load_probe_points(model: ModelRef) -> list[ProbePoint]:
@@ -61,12 +64,14 @@ def load_probe_points(model: ModelRef) -> list[ProbePoint]:
             anchor = info.get("pseudoAnchor")
             marker = info.get("markerLine")
             if anchor or marker:
-                points.append(ProbePoint(
-                    symbol=sym,
-                    source_file=file_id,
-                    pseudo_anchor=anchor,
-                    marker_line=marker,
-                ))
+                points.append(
+                    ProbePoint(
+                        symbol=sym,
+                        source_file=file_id,
+                        pseudo_anchor=anchor,
+                        marker_line=marker,
+                    )
+                )
     return points
 
 

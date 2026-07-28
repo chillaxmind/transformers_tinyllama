@@ -6,6 +6,7 @@ Gate 2: graph correctness (per-layer HF vs TRT, gate at tolerance) — needs a
 
 See determinism-harness spec, "Preflight gate" requirements.
 """
+
 from __future__ import annotations
 
 from .backends.base import Backend

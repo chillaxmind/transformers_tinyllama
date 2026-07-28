@@ -31,7 +31,7 @@
 
 ## 4. C++ network builder (Phase 3)
 
-- [ ] 4.1 Create `cpp/builder/build_engine.cpp` skeleton (arg parsing for `--weights`, `--layout`, `--config <build.toml>`, `--debug-outputs`, `--out <engine>`; mmap `weights.bin`; load `layout.json`)
+- [x] 4.1 Create `cpp/builder/build_engine.cpp` skeleton (arg parsing for `--weights`, `--layout`, `--config <build.toml>`, `--debug-outputs`, `--out <engine>`; mmap `weights.bin`; load `layout.json`)
 - [ ] 4.2 Implement embedding layer (`addGather` on the token embedding weight)
 - [ ] 4.3 Implement `LlamaRMSNorm` as TRT ops (reduce mean of x², add eps, rsqrt, mul) per pca pseudo-code `## LlamaRMSNorm.forward`
 - [ ] 4.4 Implement `LlamaRotaryEmbedding` (inv_freq constants, cos/sin tables) per `## LlamaRotaryEmbedding.forward` and `## LlamaRotaryEmbedding.compute_default_rope_parameters`

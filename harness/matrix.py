@@ -7,6 +7,7 @@ Matrix B: per-layer drift vs HF reference — requires a debug TRT engine;
 
 See determinism-harness spec, "Matrix A" and "Matrix B" requirements.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -28,7 +29,10 @@ class RepeatabilityRow:
 
 
 def run_repeatability(
-    backend: Backend, runtime: RuntimeConfig, prompt: str, n_runs: int,
+    backend: Backend,
+    runtime: RuntimeConfig,
+    prompt: str,
+    n_runs: int,
     max_new_tokens: int,
 ) -> RepeatabilityRow:
     row = RepeatabilityRow(runtime=runtime)
@@ -47,8 +51,11 @@ def run_repeatability(
 
 
 def run_repeatability_matrix(
-    backend: Backend, runtimes: list[RuntimeConfig], prompts: list[str],
-    n_runs: int, max_new_tokens: int,
+    backend: Backend,
+    runtimes: list[RuntimeConfig],
+    prompts: list[str],
+    n_runs: int,
+    max_new_tokens: int,
 ) -> dict[str, list[RepeatabilityRow]]:
     """Returns {prompt_label: [RepeatabilityRow per runtime config]}."""
     out: dict[str, list[RepeatabilityRow]] = {}

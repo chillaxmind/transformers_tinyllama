@@ -5,6 +5,7 @@ registered at the layers named by the pca manifest probe points. See
 determinism-harness spec, "Backend Protocol" and "Chat-template application"
 requirements.
 """
+
 from __future__ import annotations
 
 from typing import Any
@@ -65,6 +66,7 @@ class HFBackend:
             tensor = output[0] if isinstance(output, tuple) else output
             if isinstance(tensor, torch.Tensor):
                 self._captured[name] = tensor.detach()
+
         return hook_fn
 
     def _clear_hooks(self) -> None:
@@ -76,9 +78,13 @@ class HFBackend:
         return self._tokenizer.encode(text, add_special_tokens=True)
 
     def generate(self, prompt_text: str, max_new_tokens: int) -> GenerationResult:
-        inputs = self._tokenizer(prompt_text, return_tensors="pt").to(self._model.device)
+        inputs = self._tokenizer(prompt_text, return_tensors="pt").to(
+            self._model.device
+        )
         with torch.inference_mode():
-            out = self._model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+            out = self._model.generate(
+                **inputs, max_new_tokens=max_new_tokens, do_sample=False
+            )
         ids = out[0].tolist()
         n_prompt = inputs["input_ids"].shape[1]
         gen_ids = ids[n_prompt:]
@@ -87,7 +93,9 @@ class HFBackend:
 
     def intermediates(self, prompt_text: str) -> IntermediateResult:
         self._captured.clear()
-        inputs = self._tokenizer(prompt_text, return_tensors="pt").to(self._model.device)
+        inputs = self._tokenizer(prompt_text, return_tensors="pt").to(
+            self._model.device
+        )
         with torch.inference_mode():
             self._model(**inputs)
         layers: dict[str, list[float]] = {}

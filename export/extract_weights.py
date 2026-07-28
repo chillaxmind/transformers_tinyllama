@@ -10,6 +10,7 @@ See export-pipeline spec, "Weight extraction to mmap-friendly binary" requiremen
 Run:
     python -m export.extract_weights --model tinyllama-chat-1.1b
 """
+
 from __future__ import annotations
 
 import argparse
@@ -46,10 +47,12 @@ def extract(model_name: str, precision: str) -> tuple[Path, Path]:
 
     # Download/load the safetensors shards via HuggingFace.
     from transformers import AutoModelForCausalLM
+
     target_dtype = getattr(torch, precision_to_torch_dtype(precision))
     print(f"Loading {model.hf_id} as {precision} ...")
     hf_model = AutoModelForCausalLM.from_pretrained(
-        model.hf_id, torch_dtype=target_dtype,
+        model.hf_id,
+        torch_dtype=target_dtype,
     )
     sd = hf_model.state_dict()
 
@@ -67,27 +70,37 @@ def extract(model_name: str, precision: str) -> tuple[Path, Path]:
                 except (TypeError, ValueError) as e:
                     raise RuntimeError(f"bad tensor size for {name}: {e}") from e
                 # Write raw bytes.
-                f.write(tensor.numpy().tobytes() if tensor.dtype not in (torch.bfloat16,)
-                        else _to_bytes(tensor))
-                layout.append({
-                    "name": name,
-                    "shape": list(tensor.shape),
-                    "dtype": tag,
-                    "byte_offset": offset,
-                    "numel": numel,
-                    "nbytes": nbytes,
-                })
+                f.write(
+                    tensor.numpy().tobytes()
+                    if tensor.dtype not in (torch.bfloat16,)
+                    else _to_bytes(tensor)
+                )
+                layout.append(
+                    {
+                        "name": name,
+                        "shape": list(tensor.shape),
+                        "dtype": tag,
+                        "byte_offset": offset,
+                        "numel": numel,
+                        "nbytes": nbytes,
+                    }
+                )
                 offset += nbytes
     except OSError as e:
         raise RuntimeError(f"cannot write {out_bin}: {e}") from e
 
-    out_layout.write_text(json.dumps({
-        "model": model.name,
-        "hf_id": model.hf_id,
-        "precision": precision,
-        "total_bytes": offset,
-        "tensors": layout,
-    }, indent=2))
+    out_layout.write_text(
+        json.dumps(
+            {
+                "model": model.name,
+                "hf_id": model.hf_id,
+                "precision": precision,
+                "total_bytes": offset,
+                "tensors": layout,
+            },
+            indent=2,
+        )
+    )
     print(f"Wrote {out_bin} ({offset} bytes) and {out_layout} ({len(layout)} tensors)")
     return out_bin, out_layout
 
@@ -98,7 +111,9 @@ def _to_bytes(tensor: torch.Tensor) -> bytes:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Extract TinyLlama weights to weights.bin + layout.json")
+    ap = argparse.ArgumentParser(
+        description="Extract TinyLlama weights to weights.bin + layout.json"
+    )
     ap.add_argument("--model", default="tinyllama-chat-1.1b")
     ap.add_argument("--precision", default="fp16", choices=["fp16", "bf16", "fp32"])
     args = ap.parse_args()

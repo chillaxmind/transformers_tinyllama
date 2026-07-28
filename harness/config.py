@@ -9,6 +9,7 @@ Splits configuration into:
 
 See determinism-harness spec, "Build/run config split" requirement.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -31,12 +32,12 @@ class ModelRef:
 
 @dataclass
 class BuildConfig:
-    precision: str = "fp16"            # fp16 | bf16 | fp32
-    attn_impl: str = "sdpa"            # sdpa | eager | flash
+    precision: str = "fp16"  # fp16 | bf16 | fp32
+    attn_impl: str = "sdpa"  # sdpa | eager | flash
     max_batch_size: int = 4
     max_seq_len: int = 2048
     workspace_mb: int = 4096
-    debug_outputs: bool = True         # debug engine for preflight + drift map
+    debug_outputs: bool = True  # debug engine for preflight + drift map
 
     def hash_key(self) -> str:
         """A stable string identifying the engine this build config produces."""
@@ -46,8 +47,8 @@ class BuildConfig:
 @dataclass
 class RuntimeConfig:
     batch_size: int = 1
-    pad_side: str = "left"             # left | right
-    decoding: str = "greedy"           # greedy | seeded-sample (future)
+    pad_side: str = "left"  # left | right
+    decoding: str = "greedy"  # greedy | seeded-sample (future)
     seed: int | None = None
     max_new_tokens: int = 64
     device: int = 0
@@ -62,6 +63,7 @@ class RuntimeConfig:
 @dataclass
 class MatrixConfig:
     """A full matrix specification loaded from a matrix TOML/YAML file."""
+
     model: str = "tinyllama-chat-1.1b"
     build: BuildConfig = field(default_factory=BuildConfig)
     runtimes: list[RuntimeConfig] = field(default_factory=list)
@@ -78,7 +80,9 @@ def load_models_yaml() -> dict[str, ModelRef]:
         # Precedence: per-model override > env var (paths.py) > models.yaml default.
         # Env vars (TT_TRANSFORMERS_REPO / TT_PCA_DIR) win over the models.yaml
         # `defaults.transformers_repo` so the container launch.sh controls paths.
-        repo = Path(spec.get("transformers_repo", str(paths.TRANSFORMERS_REPO))).expanduser()
+        repo = Path(
+            spec.get("transformers_repo", str(paths.TRANSFORMERS_REPO))
+        ).expanduser()
         pca_override = spec.get("pca_dir")
         if pca_override:
             pca = Path(pca_override).expanduser()
@@ -102,7 +106,9 @@ def load_models_yaml() -> dict[str, ModelRef]:
 def get_model(name: str) -> ModelRef:
     models = load_models_yaml()
     if name not in models:
-        raise KeyError(f"model '{name}' not in configs/models.yaml (have: {list(models)})")
+        raise KeyError(
+            f"model '{name}' not in configs/models.yaml (have: {list(models)})"
+        )
     return models[name]
 
 
@@ -111,5 +117,7 @@ _DTYPE_MAP = {"fp16": "float16", "bf16": "bfloat16", "fp32": "float32"}
 
 def precision_to_torch_dtype(precision: str) -> str:
     if precision not in _DTYPE_MAP:
-        raise ValueError(f"precision must be one of {list(_DTYPE_MAP)}, got {precision!r}")
+        raise ValueError(
+            f"precision must be one of {list(_DTYPE_MAP)}, got {precision!r}"
+        )
     return _DTYPE_MAP[precision]

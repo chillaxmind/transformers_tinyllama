@@ -4,6 +4,7 @@ The comparison layer only ever sees GenerationResult and intermediate tensors.
 Two implementations: HFBackend (in-process Python) and TRTCppBackend
 (subprocess). See determinism-harness spec, "Backend Protocol" requirement.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ class GenerationResult:
 class IntermediateResult:
     """Per-layer intermediate tensors for the graph-correctness preflight and
     the per-layer drift map (Matrix B)."""
+
     layers: dict[str, list[float]] = field(default_factory=dict)
 
 

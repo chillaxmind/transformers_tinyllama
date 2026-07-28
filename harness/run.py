@@ -6,6 +6,7 @@ Usage:
 Orchestrates: load config → preflight gates → matrix execution → reporter.
 See determinism-harness spec.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -20,7 +21,12 @@ from .config import BuildConfig, RuntimeConfig, get_model
 from .backends.hf import HFBackend
 from .matrix import run_repeatability_matrix
 from .preflight import PreflightError, check_graph_correctness, check_tokenizer_parity
-from .reporter import print_matrix_a_summary, write_env_json, write_matrix_a, write_results_json
+from .reporter import (
+    print_matrix_a_summary,
+    write_env_json,
+    write_matrix_a,
+    write_results_json,
+)
 
 
 def _load_matrix_file(path: Path) -> dict:
@@ -61,9 +67,13 @@ def _build_matrix_from_file(raw: dict):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="TinyLlama determinism harness")
-    ap.add_argument("--matrix", required=True, help="path to a matrix config (toml/yaml)")
+    ap.add_argument(
+        "--matrix", required=True, help="path to a matrix config (toml/yaml)"
+    )
     ap.add_argument("--report", default=None, help="report output directory")
-    ap.add_argument("--backend", default="hf", choices=["hf", "trt", "both"], help="backend to run")
+    ap.add_argument(
+        "--backend", default="hf", choices=["hf", "trt", "both"], help="backend to run"
+    )
     ap.add_argument("--n-runs", type=int, default=None, help="override runs per config")
     args = ap.parse_args()
 
@@ -76,8 +86,10 @@ def main() -> int:
     model_name = raw.get("model", "tinyllama-chat-1.1b")
     model = get_model(model_name)
 
-    report_dir = Path(args.report) if args.report else (
-        paths.PROJECT_ROOT / "reports" / datetime.now().strftime("%Y%m%d_%H%M%S")
+    report_dir = (
+        Path(args.report)
+        if args.report
+        else (paths.PROJECT_ROOT / "reports" / datetime.now().strftime("%Y%m%d_%H%M%S"))
     )
     report_dir.mkdir(parents=True, exist_ok=True)
 
@@ -105,7 +117,9 @@ def main() -> int:
         return 2
 
     # --- Matrix A ---
-    print(f"\nRunning Matrix A on HF ({n_runs} runs × {len(runtimes)} configs × {len(prompts)} prompts) ...")
+    print(
+        f"\nRunning Matrix A on HF ({n_runs} runs × {len(runtimes)} configs × {len(prompts)} prompts) ..."
+    )
     matrix = run_repeatability_matrix(hf, runtimes, prompts, n_runs, max_new)
 
     # --- Report ---
@@ -115,7 +129,9 @@ def main() -> int:
     # env.json receipt
     engine_hash = None  # Phase 5: hash of the loaded .engine
     build_hash = hashlib.sha256(build.hash_key().encode()).hexdigest()[:16]
-    env = write_env_json(report_dir, engine_hash=engine_hash, build_config_hash=build_hash)
+    env = write_env_json(
+        report_dir, engine_hash=engine_hash, build_config_hash=build_hash
+    )
     write_results_json(report_dir, matrix, env)
 
     hf.unload()
