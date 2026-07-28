@@ -43,7 +43,7 @@
 - [x] 4.10 Assemble `LlamaDecoderLayer` (pre-norm residuals, attention, MLP) per `## LlamaDecoderLayer.forward` — verified with static shapes (B=1,S=1,past_len=1); dynamic shapes in 4.11
 - [x] 4.11 Assemble `LlamaModel` (embed + 22 blocks + final norm) per `## LlamaModel.forward`
 - [x] 4.12 Assemble `LlamaForCausalLM` (lm_head + logits) per `## LlamaForCausalLM.forward`
-- [ ] 4.13 Implement the `--debug-outputs` flag (mark the pca-manifest probe-point tensors as network outputs)
+- [x] 4.13 Implement the `--debug-outputs` flag (mark the pca-manifest probe-point tensors as network outputs)
 - [ ] 4.14 Configure the builder with pinned tactics + persisted timing cache; serialize the engine; write companion `build.json` (build config, TRT version, GPU, build config hash)
 - [ ] 4.15 Build a first `tinyllama_fp16_sdpa.engine` (+ debug variant) and record the `build.json`
 

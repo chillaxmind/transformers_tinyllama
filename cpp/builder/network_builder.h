@@ -93,6 +93,18 @@ private:
     // Storage for small scalar constants (eps, scaling) so their addresses
     // stay valid for the lifetime of network construction.
     std::vector<float> scalar_pool_;
+    // Intermediate tensors collected during graph construction, marked as
+    // network outputs when bc_.debug_outputs is true (the drift-map apparatus).
+    std::vector<std::pair<std::string, nvinfer1::ITensor*>> intermediates_;
+    void record_intermediate(const std::string& name, nvinfer1::ITensor* t) {
+        if (bc_.debug_outputs) intermediates_.push_back({name, t});
+    }
+    void mark_intermediates() {
+        for (auto& [name, t] : intermediates_) {
+            t->setName(name.c_str());
+            net_.markOutput(*t);
+        }
+    }
 };
 
 }  // namespace tt

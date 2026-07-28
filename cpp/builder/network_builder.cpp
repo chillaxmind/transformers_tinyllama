@@ -455,11 +455,15 @@ nvinfer1::ITensor* NetworkBuilder::addDecoderLayer(nvinfer1::ITensor* hidden, in
     auto* h1 = addRMSNorm(hidden, base + "input_layernorm.weight");
     auto* attn_out = addAttention(h1, cos, sin, mask, layer_idx, past_key, past_value,
                                    present_key, present_value);
+    record_intermediate("layer_" + std::to_string(layer_idx) + ".attn_out", attn_out);
     auto* res1 = addBinary(hidden, attn_out, nvinfer1::ElementWiseOperation::kSUM);
     // MLP sub-block.
     auto* h2 = addRMSNorm(res1, base + "post_attention_layernorm.weight");
     auto* mlp_out = addMLP(h2, layer_idx);
-    return addBinary(res1, mlp_out, nvinfer1::ElementWiseOperation::kSUM);
+    record_intermediate("layer_" + std::to_string(layer_idx) + ".mlp_out", mlp_out);
+    auto* block_out = addBinary(res1, mlp_out, nvinfer1::ElementWiseOperation::kSUM);
+    record_intermediate("layer_" + std::to_string(layer_idx) + ".block_out", block_out);
+    return block_out;
 }
 
 void NetworkBuilder::addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::ITensor* position_ids,
@@ -493,9 +497,12 @@ void NetworkBuilder::addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::I
 
     // Final norm + lm_head.
     hidden = addRMSNorm(hidden, "model.norm.weight");
+    record_intermediate("model.final_norm", hidden);
     auto* logits = addLinear(hidden, "lm_head.weight", lc_.vocab_size);  // [B,S,vocab]
     logits->setName("logits");
     net_.markOutput(*logits);
+    // Mark intermediates if debug_outputs is on.
+    mark_intermediates();
 }
 
 // ---- top-level build (task 4.1: wire inputs only) ----
