@@ -42,10 +42,13 @@ def run_repeatability(
         # runtime axes as kwargs so HFBackend can use them. TRTCppBackend ignores
         # them for now — its engine has fixed batch=1.)
         try:
-            res = backend.generate(prompt, max_new_tokens=max_new_tokens,
-                                   batch_size=runtime.batch_size,
-                                   pad_side=runtime.pad_side,
-                                   det_algos=runtime.det_algos)
+            res = backend.generate(
+                prompt,
+                max_new_tokens=max_new_tokens,
+                batch_size=runtime.batch_size,
+                pad_side=runtime.pad_side,
+                det_algos=runtime.det_algos,
+            )
         except TypeError:
             # Backend doesn't accept batch_size/pad_side kwargs.
             res = backend.generate(prompt, max_new_tokens=max_new_tokens)
