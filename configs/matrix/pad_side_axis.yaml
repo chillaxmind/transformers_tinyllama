@@ -1,0 +1,31 @@
+# Matrix config: pad_side axis (left vs right) — does padding direction
+# affect repeatability? Run with --backend hf --n-runs 3
+# Run: python -m harness.run --matrix configs/matrix/pad_side_axis.yaml
+#        --backend hf --n-runs 3
+
+model: tinyllama-chat-1.1b
+n_runs: 3
+max_new_tokens: 8
+
+build:
+  precision: fp16
+  attn_impl: sdpa
+  debug_outputs: true
+
+runtimes:
+  - batch_size: 1
+    pad_side: left
+    decoding: greedy
+    max_new_tokens: 8
+  - batch_size: 2
+    pad_side: left
+    decoding: greedy
+    max_new_tokens: 8
+  - batch_size: 2
+    pad_side: right
+    decoding: greedy
+    max_new_tokens: 8
+
+prompts:
+  - "Hello"
+  - "The capital of France is"

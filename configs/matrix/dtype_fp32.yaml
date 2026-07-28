@@ -1,0 +1,18 @@
+model: tinyllama-chat-1.1b
+n_runs: 3
+max_new_tokens: 8
+
+build:
+  precision: fp32
+  attn_impl: sdpa
+  debug_outputs: true
+
+runtimes:
+  - batch_size: 1
+    pad_side: left
+    decoding: greedy
+    max_new_tokens: 8
+
+prompts:
+  - "Hello"
+  - "The capital of France is"

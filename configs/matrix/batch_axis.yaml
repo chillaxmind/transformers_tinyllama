@@ -1,0 +1,31 @@
+# Matrix config: batch_size axis (1, 2, 4) — the classic determinism test.
+# Does the same prompt produce the same output when run alone (batch=1) vs
+# padded alongside duplicates (batch=2, 4)? This is the headline drift finding.
+# Run: python -m harness.run --matrix configs/matrix/batch_axis.yaml --backend hf --n-runs 3
+
+model: tinyllama-chat-1.1b
+n_runs: 3
+max_new_tokens: 8
+
+build:
+  precision: fp16
+  attn_impl: sdpa
+  debug_outputs: true
+
+runtimes:
+  - batch_size: 1
+    pad_side: left
+    decoding: greedy
+    max_new_tokens: 8
+  - batch_size: 2
+    pad_side: left
+    decoding: greedy
+    max_new_tokens: 8
+  - batch_size: 4
+    pad_side: left
+    decoding: greedy
+    max_new_tokens: 8
+
+prompts:
+  - "Hello"
+  - "The capital of France is"

@@ -1,0 +1,24 @@
+# Matrix config: dtype axis (fp16, bf16, fp32) — does precision affect
+# repeatability? Each dtype is a separate build config; the harness loads
+# the HF model with the matching torch_dtype.
+# Run: python -m harness.run --matrix configs/matrix/dtype_axis.yaml
+#        --backend hf --n-runs 3
+
+model: tinyllama-chat-1.1b
+n_runs: 3
+max_new_tokens: 8
+
+build:
+  precision: fp16
+  attn_impl: sdpa
+  debug_outputs: true
+
+runtimes:
+  - batch_size: 1
+    pad_side: left
+    decoding: greedy
+    max_new_tokens: 8
+
+prompts:
+  - "Hello"
+  - "The capital of France is"

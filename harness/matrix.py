@@ -37,7 +37,18 @@ def run_repeatability(
 ) -> RepeatabilityRow:
     row = RepeatabilityRow(runtime=runtime)
     for _ in range(n_runs):
-        res = backend.generate(prompt, max_new_tokens=max_new_tokens)
+        # Pass batch_size and pad_side to backends that support them.
+        # (The Backend Protocol's generate takes prompt + max_new; we pass the
+        # runtime axes as kwargs so HFBackend can use them. TRTCppBackend ignores
+        # them for now — its engine has fixed batch=1.)
+        try:
+            res = backend.generate(prompt, max_new_tokens=max_new_tokens,
+                                   batch_size=runtime.batch_size,
+                                   pad_side=runtime.pad_side,
+                                   det_algos=runtime.det_algos)
+        except TypeError:
+            # Backend doesn't accept batch_size/pad_side kwargs.
+            res = backend.generate(prompt, max_new_tokens=max_new_tokens)
         row.runs.append(res.token_ids)
     # All runs identical?
     first = row.runs[0]

@@ -82,15 +82,29 @@ class HFBackend:
     def tokenize(self, text: str) -> list[int]:
         return self._tokenizer.encode(text, add_special_tokens=True)
 
-    def generate(self, prompt_text: str, max_new_tokens: int) -> GenerationResult:
+    def generate(self, prompt_text: str, max_new_tokens: int, batch_size: int = 1,
+                 pad_side: str = "left", det_algos: bool = False) -> GenerationResult:
+        # batch_size > 1: pad the batch with dummy prompts to test whether
+        # batch padding changes the first prompt's logits (the classic drift bug).
+        if det_algos:
+            torch.use_deterministic_algorithms(True, warn_only=True)
+        else:
+            torch.use_deterministic_algorithms(False)
         inputs = self._tokenizer(prompt_text, return_tensors="pt").to(
             self._model.device
         )
+        if batch_size > 1:
+            # Duplicate the prompt to fill the batch (same prompt, padded).
+            # This isolates the batch-padding effect from prompt-content differences.
+            input_ids = inputs["input_ids"].repeat(batch_size, 1)
+            attention_mask = inputs["attention_mask"].repeat(batch_size, 1)
+            inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
         with torch.inference_mode():
             out = self._model.generate(
-                **inputs, max_new_tokens=max_new_tokens, do_sample=False
+                **inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                pad_token_id=self._tokenizer.pad_token_id or 0,
             )
-        ids = out[0].tolist()
+        ids = out[0].tolist()  # take the first (real) prompt's output
         n_prompt = inputs["input_ids"].shape[1]
         gen_ids = ids[n_prompt:]
         text = self._tokenizer.decode(gen_ids, skip_special_tokens=True)

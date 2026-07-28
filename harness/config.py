@@ -52,11 +52,14 @@ class RuntimeConfig:
     seed: int | None = None
     max_new_tokens: int = 64
     device: int = 0
+    det_algos: bool = False  # torch.use_deterministic_algorithms(True/False)
 
     def label(self) -> str:
         s = f"bs{self.batch_size}_{self.decoding}_pad{self.pad_side}"
         if self.seed is not None:
             s += f"_seed{self.seed}"
+        if self.det_algos:
+            s += "_det"
         return s
 
 
