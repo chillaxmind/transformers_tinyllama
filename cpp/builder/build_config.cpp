@@ -13,6 +13,7 @@ BuildConfig load_build_config(const std::string& path) {
     nlohmann::json j;
     in >> j;
     BuildConfig c;
+    if (j.contains("mode")) c.mode = j["mode"].get<std::string>();
     if (j.contains("precision")) c.precision = j["precision"].get<std::string>();
     if (j.contains("attn_impl")) c.attn_impl = j["attn_impl"].get<std::string>();
     if (j.contains("max_batch_size")) c.max_batch_size = j["max_batch_size"].get<int>();

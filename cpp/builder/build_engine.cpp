@@ -41,6 +41,7 @@ class StdoutLogger : public nvinfer1::ILogger {
 int main(int argc, char** argv) {
     std::string weights_path, layout_path, config_path, out_path;
     bool debug_outputs_flag = false;
+    std::string mode_override;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
@@ -49,17 +50,19 @@ int main(int argc, char** argv) {
         else if (a == "--config") config_path = next();
         else if (a == "--out") out_path = next();
         else if (a == "--debug-outputs") debug_outputs_flag = true;
+        else if (a == "--mode") mode_override = next();
         else { std::fprintf(stderr, "build_engine: unknown arg '%s'\n", a.c_str()); return 1; }
     }
     if (weights_path.empty() || layout_path.empty() || config_path.empty() || out_path.empty()) {
         std::fprintf(stderr,
-            "usage: build_engine --weights <bin> --layout <json> --config <json> --out <engine> [--debug-outputs]\n");
+            "usage: build_engine --weights <bin> --layout <json> --config <json> --out <engine> [--mode prefill|decode] [--debug-outputs]\n");
         return 1;
     }
 
     tt::BuildConfig bc = tt::load_build_config(config_path);
     if (debug_outputs_flag) bc.debug_outputs = true;
-    std::fprintf(stderr, "build_engine: config=%s out=%s\n", config_path.c_str(), out_path.c_str());
+    if (!mode_override.empty()) bc.mode = mode_override;
+    std::fprintf(stderr, "build_engine: config=%s out=%s mode=%s\n", config_path.c_str(), out_path.c_str(), bc.mode.c_str());
     std::fprintf(stderr, "  build: %s\n", bc.hash_key().c_str());
 
     tt::LlamaConfig lc;
@@ -97,27 +100,44 @@ int main(int argc, char** argv) {
     config->setTimingCache(*timing_cache, true /*ignoreMismatch*/);
 
     // Build the graph.
-    std::fprintf(stderr, "build_engine: building graph...\n");
+    std::fprintf(stderr, "build_engine: building graph (mode=%s)...\n", bc.mode.c_str());
     tt::NetworkBuilder nb(*network, weights, lc, bc);
     nb.build();
     std::fprintf(stderr, "build_engine: graph built. configuring profile...\n");
 
-    // Optimization profile: fixed S=32, past_len=1 (zero placeholder).
+    // Optimization profile — mode-dependent.
     auto* profile = builder->createOptimizationProfile();
     auto set_static = [&](const char* name, nvinfer1::Dims d) {
         profile->setDimensions(name, nvinfer1::OptProfileSelector::kMIN, d);
         profile->setDimensions(name, nvinfer1::OptProfileSelector::kOPT, d);
         profile->setDimensions(name, nvinfer1::OptProfileSelector::kMAX, d);
     };
-    const int S = 32;
-    set_static("input_ids",      {2, {1, S}});
-    set_static("position_ids",   {2, {1, S}});
-    set_static("attention_mask", {4, {1, 1, S, S + 1}});
-    for (int i = 0; i < lc.num_hidden_layers; ++i) {
-        std::string pk = "past_key_" + std::to_string(i);
-        std::string pv = "past_value_" + std::to_string(i);
-        set_static(pk.c_str(), {4, {1, lc.num_key_value_heads, 1, lc.head_dim}});
-        set_static(pv.c_str(), {4, {1, lc.num_key_value_heads, 1, lc.head_dim}});
+    auto set_dyn = [&](const char* name, nvinfer1::Dims mn, nvinfer1::Dims opt, nvinfer1::Dims mx) {
+        profile->setDimensions(name, nvinfer1::OptProfileSelector::kMIN, mn);
+        profile->setDimensions(name, nvinfer1::OptProfileSelector::kOPT, opt);
+        profile->setDimensions(name, nvinfer1::OptProfileSelector::kMAX, mx);
+    };
+    if (bc.mode == "prefill") {
+        // Prefill: fixed S = max_seq_len (runner pads the prompt to this).
+        const int S = bc.max_seq_len;
+        set_static("input_ids",      {2, {1, S}});
+        set_static("position_ids",   {2, {1, S}});
+        set_static("attention_mask", {4, {1, 1, S, S}});
+    } else {
+        // Decode: S=1 fixed, past_len=64 fixed (static). Dynamic past_len caused
+        // std::length_error in TRT's shape analysis across 22 layers. Fixed
+        // past_len=64 means the runner must use exactly 64 past tokens (pad if
+        // fewer). This is a limitation to revisit; for now it builds and works.
+        set_static("input_ids",      {2, {1, 1}});
+        set_static("position_ids",   {2, {1, 1}});
+        set_static("attention_mask", {4, {1, 1, 1, 65}});  // past_len+1 = 65
+        int kv = lc.num_key_value_heads, hd = lc.head_dim;
+        for (int i = 0; i < lc.num_hidden_layers; ++i) {
+            std::string pk = "past_key_" + std::to_string(i);
+            std::string pv = "past_value_" + std::to_string(i);
+            set_static(pk.c_str(), {4, {1, kv, 64, hd}});
+            set_static(pv.c_str(), {4, {1, kv, 64, hd}});
+        }
     }
     config->addOptimizationProfile(profile);
 

@@ -32,6 +32,8 @@ public:
 
     // Build the full LlamaForCausalLM graph. Called once from build_engine.cpp.
     void build();
+    void buildPrefill();
+    void buildDecode();
 
 private:
     // --- sub-ops (each maps to a pca pseudo-code ## section) ---
@@ -55,6 +57,10 @@ private:
     // 4.8 eager_attention_forward (math: QK^T/scale, +mask, softmax, @V, transpose)
     nvinfer1::ITensor* addAttentionMath(nvinfer1::ITensor* q, nvinfer1::ITensor* k,
                                          nvinfer1::ITensor* v, nvinfer1::ITensor* mask);
+    // 5D broadcast variant for GQA (decode with dynamic past_len):
+    // q [B,kv,n_rep,S,hd], k/v [B,kv,1,S_kv,hd] -> matmul broadcasts over n_rep.
+    nvinfer1::ITensor* addAttentionMathBroadcast(nvinfer1::ITensor* q, nvinfer1::ITensor* k,
+                                                  nvinfer1::ITensor* v, nvinfer1::ITensor* mask);
     // 4.8 full attention (proj, reshape, rotary, repeat_kv, KV-cache, math, o_proj)
     // Takes the post-norm hidden states; produces o_proj output [B,S,hidden]
     // and the updated present_key/present_value [B,kv,past_len+S,head_dim].
@@ -72,10 +78,11 @@ private:
                                         nvinfer1::ITensor* past_key, nvinfer1::ITensor* past_value,
                                         nvinfer1::ITensor*& present_key, nvinfer1::ITensor*& present_value);
     // 4.11/4.12 model (22 blocks + final norm) + lm_head -> logits
-    // Declares per-layer past_key_i/past_value_i inputs internally and marks
-    // logits + all present_key_i/present_value_i as outputs.
+    // past_keys/past_values: empty for prefill (no KV cache), per-layer inputs for decode.
     void addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::ITensor* position_ids,
-                            nvinfer1::ITensor* mask);
+                            nvinfer1::ITensor* mask,
+                            std::vector<nvinfer1::ITensor*> past_keys,
+                            std::vector<nvinfer1::ITensor*> past_values);
 
     // --- helpers ---
     nvinfer1::ITensor* addConstantFromWeights(const std::string& name,
