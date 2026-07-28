@@ -12,7 +12,7 @@ layer by layer construction is because the AI model used the pseudocode and anno
 the `transformers_llama` repo to guide its construction of TinyLlama in TensorRT. This repo also 
 demonstrates a framework for testing that the outputs from the TensorRT model are equivalent or 
 substantially comparable to the output from the reference TinyLlama model implemented with 
-HuggingFace Transformers. 
+HuggingFace Transformers. The test prompts used are "Hello" and "The capital of France is".
 
 This repo also contains a config file to potentially retarget the framework to other models 
 besides TinyLlama.
@@ -83,7 +83,7 @@ Mounts the project at `/workspace/transformers_tinyllama`, the HF cache at
 `/workspace/hf_cache`, and the transformers repo (with pca metadata) at
 `/workspace/transformers_repo`. Drops you into a bash shell with GPU access.
 
-### 4. Build the C++ binaries (inside the container)
+### 4. Build the C++ binaries (inside the container at `/workspace/transformers_tinyllama`)
 
 ```bash
 docker/build_cpp.sh
@@ -94,7 +94,7 @@ Produces `build/out/build_engine` and `build/out/trt_runner`.
 ### 5. Extract TinyLlama weights
 
 ```bash
-python -m export.extract_weights --model tinyllama-chat-1.1b --precision fp16
+python3 -m export.extract_weights --model tinyllama-chat-1.1b --precision fp16
 ```
 
 Writes `engines/weights.bin` (2.1 GB) + `engines/layout.json` (201 tensors).
@@ -102,7 +102,7 @@ Writes `engines/weights.bin` (2.1 GB) + `engines/layout.json` (201 tensors).
 ### 6. Download the tokenizer model
 
 ```bash
-python -c "
+python3 -c "
 from huggingface_hub import hf_hub_download
 import shutil
 p = hf_hub_download('TinyLlama/TinyLlama-1.1B-Chat-v1.0', 'tokenizer.model')
@@ -135,14 +135,14 @@ deterministic rebuilds).
 
 ```bash
 # HF-only repeatability (fast, no TRT needed)
-python -m harness.run \
+python3 -m harness.run \
     --matrix configs/matrix/batch_axis.yaml \
     --backend hf \
     --n-runs 3 \
     --report reports/my_study
 
 # Both backends (HF + TRT, with per-layer drift)
-python -m harness.run \
+python3 -m harness.run \
     --matrix configs/matrix/greedy_fp16.yaml \
     --backend both \
     --n-runs 3 \
@@ -176,7 +176,7 @@ export HF_HOME=$HOME/.cache/huggingface
 export TT_TRANSFORMERS_REPO=/path/to/transformers/repo
 export TT_PCA_DIR=/path/to/transformers/repo/pca
 
-python -m harness.run --matrix configs/matrix/greedy_fp16.yaml --backend hf
+python3 -m harness.run --matrix configs/matrix/greedy_fp16.yaml --backend hf
 ```
 
 ## Project Structure
