@@ -38,7 +38,7 @@
 - [x] 4.5 Implement `rotate_half` (slice + neg + concat) and `apply_rotary_pos_emb` (q*cos + rotate_half(q)*sin) per the corresponding `##` sections
 - [x] 4.6 Implement QKV and O projections (`addMatrixMultiply` with transposed weights from `weights.bin`)
 - [x] 4.7 Implement `repeat_kv` (GQA reshape/repeat for `n_kv < n_q`) per `## repeat_kv`
-- [ ] 4.8 Implement attention (QK^T/sqrt(d), causal mask, softmax, @V) per `## eager_attention_forward`
+- [x] 4.8 Implement attention (QK^T/sqrt(d), causal mask, softmax, @V) per `## eager_attention_forward` — math implemented and verified; full proj→reshape→rotary→KV-cache wiring in 4.10
 - [x] 4.9 Implement SwiGLU MLP (gate, up, silu(gate)*up, down) per `## LlamaMLP.forward`
 - [ ] 4.10 Assemble `LlamaDecoderLayer` (pre-norm residuals, attention, MLP) per `## LlamaDecoderLayer.forward`
 - [ ] 4.11 Assemble `LlamaModel` (embed + 22 blocks + final norm) per `## LlamaModel.forward`

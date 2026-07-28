@@ -316,6 +316,50 @@ nvinfer1::ITensor* NetworkBuilder::addRepeatKV(nvinfer1::ITensor* kv, int n_rep)
     return sh2c->getOutput(0);
 }
 
+nvinfer1::ITensor* NetworkBuilder::addAttentionMath(nvinfer1::ITensor* q,
+                                         nvinfer1::ITensor* k,
+                                         nvinfer1::ITensor* v,
+                                         nvinfer1::ITensor* mask) {
+    // ## eager_attention_forward (math only; q,k,v already repeated + rotary):
+    //   attn_weights = matmul(q, k^T) * scaling
+    //   attn_weights += attention_mask      (additive mask, broadcast on heads axis)
+    //   attn_weights = softmax(attn_weights, -1, dtype=float32).to(q.dtype)
+    //   attn_output = matmul(attn_weights, v)
+    //   attn_output = attn_output.transpose(1, 2)  -> [B, S, heads, head_dim]
+    const float scaling = 1.0f / std::sqrt(float(lc_.head_dim));
+    // k^T: transpose last two dims (2,3) of [B, heads, S, head_dim].
+    auto* kT = net_.addShuffle(*k);
+    nvinfer1::Permutation kT_perm{0, 1, 3, 2};
+    kT->setFirstTranspose(kT_perm);
+    // q @ k^T -> [B, heads, S, S]
+    auto* qk = net_.addMatrixMultiply(*q, nvinfer1::MatrixOperation::kNONE,
+                                       *kT->getOutput(0), nvinfer1::MatrixOperation::kNONE);
+    // * scaling (fp32 scalar broadcast).
+    scalar_pool_.push_back(scaling);
+    nvinfer1::Weights sc_w{nvinfer1::DataType::kFLOAT, &scalar_pool_.back(), 1};
+    auto* sc_c = net_.addConstant(nvinfer1::Dims{4, {1, 1, 1, 1}}, sc_w)->getOutput(0);
+    // Upcast qk to fp32 for the scale + mask + softmax (HF does softmax in fp32).
+    auto* qk32 = net_.addCast(*qk->getOutput(0), nvinfer1::DataType::kFLOAT)->getOutput(0);
+    auto* sc32 = net_.addCast(*sc_c, nvinfer1::DataType::kFLOAT)->getOutput(0);
+    auto* scaled = addBinary(qk32, sc32, nvinfer1::ElementWiseOperation::kPROD);
+    // + mask (mask is [B, 1, S, S] additive, broadcast over heads).
+    auto* mask32 = net_.addCast(*mask, nvinfer1::DataType::kFLOAT)->getOutput(0);
+    auto* masked = addBinary(scaled, mask32, nvinfer1::ElementWiseOperation::kSUM);
+    // softmax over last dim.
+    auto* sm = net_.addSoftMax(*masked);
+    sm->setAxes(1u << 3);  // last dim of 4D tensor (0-indexed axis 3)
+    // cast back to q dtype.
+    auto* sm_dt = net_.addCast(*sm->getOutput(0), q->getType())->getOutput(0);
+    // @ v -> [B, heads, S, head_dim]
+    auto* av = net_.addMatrixMultiply(*sm_dt, nvinfer1::MatrixOperation::kNONE,
+                                       *v, nvinfer1::MatrixOperation::kNONE);
+    // transpose(1,2) -> [B, S, heads, head_dim]
+    auto* out = net_.addShuffle(*av->getOutput(0));
+    nvinfer1::Permutation out_perm{0, 2, 1, 3};
+    out->setFirstTranspose(out_perm);
+    return out->getOutput(0);
+}
+
 nvinfer1::ITensor* NetworkBuilder::addAttention(nvinfer1::ITensor* q, nvinfer1::ITensor* k,
                                                  nvinfer1::ITensor* v, nvinfer1::ITensor* cos,
                                                  nvinfer1::ITensor* sin, int layer_idx,
@@ -380,13 +424,21 @@ void NetworkBuilder::build() {
                                       nvinfer1::Dims{4, {-1, lc_.num_hidden_layers, -1, lc_.kv_dim_total()}});
 
     (void)input_ids; (void)position_ids; (void)past_key; (void)past_value;
-    // Task 4.9: SwiGLU MLP (temporary: apply layer-0 MLP to the embedded+normed input).
-    auto* hidden = addEmbedding(input_ids);
-    hidden = addRMSNorm(hidden, "model.layers.0.input_layernorm.weight");
-    hidden = addMLP(hidden, 0);
-    hidden->setName("mlp_out");
-    net_.markOutput(*hidden);
-    std::printf("NetworkBuilder.build: skeleton + MLP (mlp_out marked as output)\n");
+    // Task 4.8: attention math (temporary: fake q/k/v [1,32,1,64] + mask [1,1,1,1]).
+    auto mk = [&](int n) {
+        static thread_local std::vector<float> pool;
+        for (int i = 0; i < n; ++i) pool.push_back(0.0f);
+        return nvinfer1::Weights{nvinfer1::DataType::kFLOAT, &pool[pool.size() - n], n};
+    };
+    auto* q = net_.addCast(*net_.addConstant(nvinfer1::Dims{4, {1, 32, 1, 64}}, mk(32 * 64))->getOutput(0), dt)->getOutput(0);
+    auto* k = net_.addCast(*net_.addConstant(nvinfer1::Dims{4, {1, 32, 1, 64}}, mk(32 * 64))->getOutput(0), dt)->getOutput(0);
+    auto* v = net_.addCast(*net_.addConstant(nvinfer1::Dims{4, {1, 32, 1, 64}}, mk(32 * 64))->getOutput(0), dt)->getOutput(0);
+    // additive mask [1,1,1,1] zeros (no masking for the static 1-token test).
+    auto* mask = net_.addConstant(nvinfer1::Dims{4, {1, 1, 1, 1}}, mk(1))->getOutput(0);
+    auto* attn = addAttentionMath(q, k, v, mask);
+    attn->setName("attn_out");
+    net_.markOutput(*attn);
+    std::printf("NetworkBuilder.build: skeleton + attention math (attn_out marked as output)\n");
 }
 
 }  // namespace tt

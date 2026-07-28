@@ -51,7 +51,10 @@ private:
                                   int out_features);
     // 4.7 repeat_kv (GQA)
     nvinfer1::ITensor* addRepeatKV(nvinfer1::ITensor* kv, int n_rep);
-    // 4.8 eager_attention_forward
+    // 4.8 eager_attention_forward (math: QK^T/scale, +mask, softmax, @V, transpose)
+    nvinfer1::ITensor* addAttentionMath(nvinfer1::ITensor* q, nvinfer1::ITensor* k,
+                                         nvinfer1::ITensor* v, nvinfer1::ITensor* mask);
+    // 4.8 full attention (proj, reshape, rotary, repeat_kv, KV-cache, math, o_proj)
     nvinfer1::ITensor* addAttention(nvinfer1::ITensor* q, nvinfer1::ITensor* k,
                                      nvinfer1::ITensor* v, nvinfer1::ITensor* cos,
                                      nvinfer1::ITensor* sin, int layer_idx,
