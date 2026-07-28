@@ -55,7 +55,15 @@ nvinfer1::ITensor* NetworkBuilder::addReduce(nvinfer1::ITensor* x, nvinfer1::Red
 // ---- sub-ops (stubs; implemented in following tasks) ----
 
 nvinfer1::ITensor* NetworkBuilder::addEmbedding(nvinfer1::ITensor* input_ids) {
-    throw std::runtime_error("addEmbedding not yet implemented (task 4.2)");
+    // LlamaModel.forward step 2: inputs_embeds = self.embed_tokens(input_ids).
+    // embed_tokens.weight: [vocab, hidden] -> gather along axis 0 with input_ids
+    // [B, S] -> hidden [B, S, hidden].
+    auto* embed = addConstantFromWeights("model.embed_tokens.weight",
+                                          nvinfer1::Dims{2, {lc_.vocab_size, lc_.hidden_size}},
+                                          precision_to_trt(bc_.precision));
+    auto* gather = net_.addGather(*embed, *input_ids, 0);
+    if (!gather) throw std::runtime_error("addGather (embedding) failed");
+    return gather->getOutput(0);
 }
 
 nvinfer1::ITensor* NetworkBuilder::addRMSNorm(nvinfer1::ITensor* x, const std::string& weight_name) {
@@ -139,9 +147,12 @@ void NetworkBuilder::build() {
                                       nvinfer1::Dims{4, {-1, lc_.num_hidden_layers, -1, lc_.kv_dim_total()}});
 
     (void)input_ids; (void)position_ids; (void)past_key; (void)past_value;
-    // Full graph construction (addModelAndLMHead) is wired in task 4.11/4.12.
-    // The skeleton just proves the inputs + weights + serialize path compiles.
-    std::printf("NetworkBuilder.build: skeleton (inputs declared, graph body pending)\n");
+    // Task 4.2: embedding (temporary output to verify the gather serializes).
+    // Replaced by the full model+lm_head in task 4.11/4.12.
+    auto* hidden = addEmbedding(input_ids);
+    hidden->setName("hidden");
+    net_.markOutput(*hidden);
+    std::printf("NetworkBuilder.build: skeleton + embedding (hidden marked as output)\n");
 }
 
 }  // namespace tt

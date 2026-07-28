@@ -81,6 +81,22 @@ int main(int argc, char** argv) {
     tt::NetworkBuilder nb(*network, weights, lc, bc);
     nb.build();
 
+    // Optimization profile for the dynamic shapes (B, S, past_len).
+    auto* profile = builder->createOptimizationProfile();
+    auto set_dyn = [&](const char* name, nvinfer1::Dims min, nvinfer1::Dims opt, nvinfer1::Dims max) {
+        profile->setDimensions(name, nvinfer1::OptProfileSelector::kMIN, min);
+        profile->setDimensions(name, nvinfer1::OptProfileSelector::kOPT, opt);
+        profile->setDimensions(name, nvinfer1::OptProfileSelector::kMAX, max);
+    };
+    int L = lc.num_hidden_layers, kv = lc.kv_dim_total();
+    // input_ids / position_ids: [B, S]
+    set_dyn("input_ids",    {2, {1, 1}},    {2, {1, 128}}, {2, {4, 2048}});
+    set_dyn("position_ids", {2, {1, 1}},    {2, {1, 128}}, {2, {4, 2048}});
+    // past_key / past_value: [B, L, past_len, kv_dim]
+    set_dyn("past_key",   {4, {1, L, 0, kv}}, {4, {1, L, 128, kv}}, {4, {4, L, 2048, kv}});
+    set_dyn("past_value", {4, {1, L, 0, kv}}, {4, {1, L, 128, kv}}, {4, {4, L, 2048, kv}});
+    config->addOptimizationProfile(profile);
+
     // Serialize.
     auto* serialized = builder->buildSerializedNetwork(*network, *config);
     if (!serialized) { std::fprintf(stderr, "FAIL: buildSerializedNetwork\n"); return 2; }
