@@ -7,6 +7,7 @@
 #include "network_builder.h"
 
 #include <cuda_runtime.h>
+#include <cmath>
 #include <stdexcept>
 #include <vector>
 
@@ -108,7 +109,50 @@ nvinfer1::ITensor* NetworkBuilder::addRMSNorm(nvinfer1::ITensor* x, const std::s
 
 void NetworkBuilder::addRotaryEmbedding(nvinfer1::ITensor* position_ids,
                                         nvinfer1::ITensor*& cos, nvinfer1::ITensor*& sin) {
-    throw std::runtime_error("addRotaryEmbedding not yet implemented (task 4.4)");
+    // ## LlamaRotaryEmbedding.compute_default_rope_parameters:
+    //   inv_freq[i] = 1.0 / (rope_theta ^ (2i / head_dim)), i in [0, head_dim/2)
+    // ## LlamaRotaryEmbedding.forward (forced float32, then cast to x.dtype):
+    //   freqs = inv_freq (outer) position_ids  -> [B, S, head_dim/2]
+    //   emb = cat(freqs, freqs, -1)            -> [B, S, head_dim]
+    //   cos = cos(emb), sin = sin(emb)         -> [B, S, head_dim]
+    const int half = lc_.head_dim / 2;  // 32 for TinyLlama
+    const nvinfer1::DataType f32 = nvinfer1::DataType::kFLOAT;
+    const nvinfer1::DataType dt = precision_to_trt(bc_.precision);
+
+    // Precompute inv_freq [half] into scalar_pool_ (contiguous, stable address).
+    const size_t inv_start = scalar_pool_.size();
+    for (int i = 0; i < half; ++i) {
+        float freq = 1.0f / std::pow(lc_.rope_theta, (2.0f * i) / float(lc_.head_dim));
+        scalar_pool_.push_back(freq);
+    }
+    nvinfer1::Weights inv_w{f32, &scalar_pool_[inv_start], half};
+    auto* inv_c = net_.addConstant(nvinfer1::Dims{1, {half}}, inv_w)->getOutput(0);
+    // inv_freq [half] -> [1, 1, half] (broadcast over B, S).
+    auto* inv_shuf = net_.addShuffle(*inv_c);
+    inv_shuf->setReshapeDimensions(nvinfer1::Dims{3, {1, 1, half}});
+
+    // position_ids [B, S] int32 -> fp32 -> [B, S, 1].
+    // TRT shuffle reshape: 0 means "copy this dim from input" (avoids the
+    // at-most-one -1 rule when both B and S are dynamic).
+    auto* pos_f32 = net_.addCast(*position_ids, f32)->getOutput(0);
+    auto* pos_shuf = net_.addShuffle(*pos_f32);
+    pos_shuf->setReshapeDimensions(nvinfer1::Dims{3, {0, 0, 1}});
+
+    // freqs = pos * inv_freq -> [B, S, half] (broadcast elementwise PROD).
+    auto* freqs = addBinary(pos_shuf->getOutput(0), inv_shuf->getOutput(0),
+                            nvinfer1::ElementWiseOperation::kPROD);
+
+    // emb = cat(freqs, freqs, axis=last) -> [B, S, head_dim].
+    nvinfer1::ITensor* cat_inputs[2] = {freqs, freqs};
+    auto* cat = net_.addConcatenation(cat_inputs, 2);
+    cat->setAxis(2);  // 0-indexed last dim of a 3D tensor
+    auto* emb = cat->getOutput(0);
+
+    // cos = cos(emb), sin = sin(emb) in fp32, then cast to x.dtype.
+    auto* cos32 = addUnary(emb, nvinfer1::UnaryOperation::kCOS);
+    auto* sin32 = addUnary(emb, nvinfer1::UnaryOperation::kSIN);
+    cos = net_.addCast(*cos32, dt)->getOutput(0);
+    sin = net_.addCast(*sin32, dt)->getOutput(0);
 }
 
 nvinfer1::ITensor* NetworkBuilder::addRotateHalf(nvinfer1::ITensor* x) {
@@ -201,13 +245,13 @@ void NetworkBuilder::build() {
                                       nvinfer1::Dims{4, {-1, lc_.num_hidden_layers, -1, lc_.kv_dim_total()}});
 
     (void)input_ids; (void)position_ids; (void)past_key; (void)past_value;
-    // Task 4.6: Linear (temporary, applies q_proj to verify matmul builds).
-    auto* hidden = addEmbedding(input_ids);
-    hidden = addRMSNorm(hidden, "model.layers.0.input_layernorm.weight");
-    hidden = addLinear(hidden, "model.layers.0.self_attn.q_proj.weight", lc_.head_dim_total());
-    hidden->setName("hidden");
-    net_.markOutput(*hidden);
-    std::printf("NetworkBuilder.build: skeleton + embedding + RMSNorm + Linear (q_proj)\n");
+    // Task 4.4: RoPE cos/sin tables (temporary output to verify the op builds).
+    nvinfer1::ITensor* cos = nullptr;
+    nvinfer1::ITensor* sin = nullptr;
+    addRotaryEmbedding(position_ids, cos, sin);
+    cos->setName("cos");
+    net_.markOutput(*cos);
+    std::printf("NetworkBuilder.build: skeleton + RoPE cos/sin (cos marked as output)\n");
 }
 
 }  // namespace tt

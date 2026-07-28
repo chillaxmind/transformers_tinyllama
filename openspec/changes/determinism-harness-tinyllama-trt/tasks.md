@@ -34,7 +34,7 @@
 - [x] 4.1 Create `cpp/builder/build_engine.cpp` skeleton (arg parsing for `--weights`, `--layout`, `--config <build.toml>`, `--debug-outputs`, `--out <engine>`; mmap `weights.bin`; load `layout.json`)
 - [x] 4.2 Implement embedding layer (`addGather` on the token embedding weight)
 - [x] 4.3 Implement `LlamaRMSNorm` as TRT ops (reduce mean of x², add eps, rsqrt, mul) per pca pseudo-code `## LlamaRMSNorm.forward`
-- [ ] 4.4 Implement `LlamaRotaryEmbedding` (inv_freq constants, cos/sin tables) per `## LlamaRotaryEmbedding.forward` and `## LlamaRotaryEmbedding.compute_default_rope_parameters`
+- [x] 4.4 Implement `LlamaRotaryEmbedding` (inv_freq constants, cos/sin tables) per `## LlamaRotaryEmbedding.forward` and `## LlamaRotaryEmbedding.compute_default_rope_parameters`
 - [ ] 4.5 Implement `rotate_half` (slice + neg + concat) and `apply_rotary_pos_emb` (q*cos + rotate_half(q)*sin) per the corresponding `##` sections
 - [x] 4.6 Implement QKV and O projections (`addMatrixMultiply` with transposed weights from `weights.bin`)
 - [ ] 4.7 Implement `repeat_kv` (GQA reshape/repeat for `n_kv < n_q`) per `## repeat_kv`
