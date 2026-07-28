@@ -123,7 +123,25 @@ void NetworkBuilder::applyRotaryPosEmb(nvinfer1::ITensor* q, nvinfer1::ITensor* 
 
 nvinfer1::ITensor* NetworkBuilder::addLinear(nvinfer1::ITensor* x, const std::string& weight_name,
                                               int out_features) {
-    throw std::runtime_error("addLinear not yet implemented (task 4.6)");
+    // HF Linear: y = x @ W^T, where W is [out_features, in_features].
+    // TRT addMatrixMultiply(A, LINEAR, B, TRANSPOSE) computes A @ B^T.
+    // x is [..., in_features]; W constant is [out_features, in_features].
+    // Determine in_features from the weight tensor's layout entry.
+    const TensorInfo* info = nullptr;
+    weights_.get(weight_name, info);
+    if (!info) throw std::runtime_error("weight not found for linear: " + weight_name);
+    int in_features = info->shape.back();
+    auto* w = addConstantFromWeights(weight_name,
+                                      nvinfer1::Dims{2, {out_features, in_features}},
+                                      precision_to_trt(bc_.precision));
+    // Reshape W [out,in] -> [1,out,in] so it matches x's 3D [B,S,in] (TRT
+    // matmul requires matching ndims; the leading 1 broadcasts over B,S).
+    auto* w_shuf = net_.addShuffle(*w);
+    w_shuf->setReshapeDimensions(nvinfer1::Dims{3, {1, out_features, in_features}});
+    auto* mm = net_.addMatrixMultiply(*x, nvinfer1::MatrixOperation::kNONE,
+                                       *w_shuf->getOutput(0), nvinfer1::MatrixOperation::kTRANSPOSE);
+    if (!mm) throw std::runtime_error("addMatrixMultiply (linear) failed for " + weight_name);
+    return mm->getOutput(0);
 }
 
 nvinfer1::ITensor* NetworkBuilder::addRepeatKV(nvinfer1::ITensor* kv, int n_rep) {
@@ -183,12 +201,13 @@ void NetworkBuilder::build() {
                                       nvinfer1::Dims{4, {-1, lc_.num_hidden_layers, -1, lc_.kv_dim_total()}});
 
     (void)input_ids; (void)position_ids; (void)past_key; (void)past_value;
-    // Task 4.3: RMSNorm the embedding (temporary, verifies the op builds).
+    // Task 4.6: Linear (temporary, applies q_proj to verify matmul builds).
     auto* hidden = addEmbedding(input_ids);
     hidden = addRMSNorm(hidden, "model.layers.0.input_layernorm.weight");
+    hidden = addLinear(hidden, "model.layers.0.self_attn.q_proj.weight", lc_.head_dim_total());
     hidden->setName("hidden");
     net_.markOutput(*hidden);
-    std::printf("NetworkBuilder.build: skeleton + embedding + RMSNorm (hidden marked as output)\n");
+    std::printf("NetworkBuilder.build: skeleton + embedding + RMSNorm + Linear (q_proj)\n");
 }
 
 }  // namespace tt
