@@ -76,8 +76,11 @@ def main() -> int:
         "--backend", default="hf", choices=["hf", "trt", "both"], help="backend to run"
     )
     ap.add_argument("--n-runs", type=int, default=None, help="override runs per config")
-    ap.add_argument("--preflight-warn-only", action="store_true",
-                   help="warn on preflight failure instead of halting (for measuring drift)")
+    ap.add_argument(
+        "--preflight-warn-only",
+        action="store_true",
+        help="warn on preflight failure instead of halting (for measuring drift)",
+    )
     args = ap.parse_args()
 
     paths.ensure_dirs()
@@ -151,6 +154,7 @@ def main() -> int:
     if trt is not None:
         print("\nRunning Matrix B (per-layer drift vs HF) ...")
         from .preflight import _max_rel_abs_diff
+
         for p_idx, prompt in enumerate(prompts):
             hi = hf.intermediates(prompt)
             ti = trt.intermediates(prompt)

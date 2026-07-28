@@ -137,7 +137,9 @@ def write_matrix_b(report_dir: Path, matrix_b: dict[str, list[dict]]) -> None:
 
 
 def write_results_json(
-    report_dir: Path, matrix: dict[str, list[RepeatabilityRow]], env: dict,
+    report_dir: Path,
+    matrix: dict[str, list[RepeatabilityRow]],
+    env: dict,
     matrix_b: dict | None = None,
 ) -> None:
     results = {
