@@ -58,7 +58,7 @@ private:
                                      nvinfer1::ITensor* past_key, nvinfer1::ITensor* past_value,
                                      nvinfer1::ITensor*& present_key, nvinfer1::ITensor*& present_value);
     // 4.9 SwiGLU MLP: down(silu(gate(x)) * up(x))
-    nvinfer1::ITensor* addMLP(nvinfer1::ITensor* x);
+    nvinfer1::ITensor* addMLP(nvinfer1::ITensor* x, int layer_idx);
     // 4.10 one decoder block
     nvinfer1::ITensor* addDecoderLayer(nvinfer1::ITensor* x, int layer_idx,
                                         nvinfer1::ITensor* cos, nvinfer1::ITensor* sin,

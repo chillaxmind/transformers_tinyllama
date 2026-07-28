@@ -325,8 +325,19 @@ nvinfer1::ITensor* NetworkBuilder::addAttention(nvinfer1::ITensor* q, nvinfer1::
     throw std::runtime_error("addAttention not yet implemented (task 4.8)");
 }
 
-nvinfer1::ITensor* NetworkBuilder::addMLP(nvinfer1::ITensor* x) {
-    throw std::runtime_error("addMLP not yet implemented (task 4.9)");
+nvinfer1::ITensor* NetworkBuilder::addMLP(nvinfer1::ITensor* x, int layer_idx) {
+    // ## LlamaMLP.forward: gate = silu(gate_proj(x)); up = up_proj(x); return down(gate * up).
+    // SiLU(x) = x * sigmoid(x) (TRT has kSIGMOID but no kSILU).
+    const std::string base = "model.layers." + std::to_string(layer_idx) + ".mlp.";
+    auto* gate_pre = addLinear(x, base + "gate_proj.weight", lc_.intermediate_size);  // [B,S,inter]
+    auto* up = addLinear(x, base + "up_proj.weight", lc_.intermediate_size);          // [B,S,inter]
+    // silu(gate) = gate * sigmoid(gate).
+    auto* sig = net_.addActivation(*gate_pre, nvinfer1::ActivationType::kSIGMOID)->getOutput(0);
+    auto* gate_act = addBinary(gate_pre, sig, nvinfer1::ElementWiseOperation::kPROD);
+    // gate * up
+    auto* prod = addBinary(gate_act, up, nvinfer1::ElementWiseOperation::kPROD);
+    // down(prod)
+    return addLinear(prod, base + "down_proj.weight", lc_.hidden_size);               // [B,S,hidden]
 }
 
 nvinfer1::ITensor* NetworkBuilder::addDecoderLayer(nvinfer1::ITensor* x, int layer_idx,
@@ -369,16 +380,13 @@ void NetworkBuilder::build() {
                                       nvinfer1::Dims{4, {-1, lc_.num_hidden_layers, -1, lc_.kv_dim_total()}});
 
     (void)input_ids; (void)position_ids; (void)past_key; (void)past_value;
-    // Task 4.7: repeat_kv (temporary: fake k [1,4,1,64] -> [1,32,1,64] via GQA
-    // stride-0 repeat + reshape, to verify the dynamic-size slice path builds).
-    std::vector<float> k_zeros(4 * 64, 0.0f);
-    nvinfer1::Weights kw{nvinfer1::DataType::kFLOAT, k_zeros.data(), 4 * 64};
-    auto* fake_k_f32 = net_.addConstant(nvinfer1::Dims{4, {1, 4, 1, 64}}, kw)->getOutput(0);
-    auto* fake_k = net_.addCast(*fake_k_f32, precision_to_trt(bc_.precision))->getOutput(0);
-    auto* k_rep = addRepeatKV(fake_k, lc_.num_key_value_groups());
-    k_rep->setName("k_rep");
-    net_.markOutput(*k_rep);
-    std::printf("NetworkBuilder.build: skeleton + repeat_kv (k_rep marked as output)\n");
+    // Task 4.9: SwiGLU MLP (temporary: apply layer-0 MLP to the embedded+normed input).
+    auto* hidden = addEmbedding(input_ids);
+    hidden = addRMSNorm(hidden, "model.layers.0.input_layernorm.weight");
+    hidden = addMLP(hidden, 0);
+    hidden->setName("mlp_out");
+    net_.markOutput(*hidden);
+    std::printf("NetworkBuilder.build: skeleton + MLP (mlp_out marked as output)\n");
 }
 
 }  // namespace tt
