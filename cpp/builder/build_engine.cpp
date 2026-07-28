@@ -77,6 +77,24 @@ int main(int argc, char** argv) {
     config->setMemoryPoolLimit(nvinfer1::MemoryPoolType::kWORKSPACE,
                                static_cast<size_t>(bc.workspace_mb) << 20);
 
+    // Pinned tactics via a persisted timing cache: subsequent rebuilds with the
+    // same build config + GPU select the same tactics (deterministic rebuild).
+    std::string cache_path = out_path + ".timingcache";
+    nvinfer1::ITimingCache* timing_cache = nullptr;
+    std::vector<uint8_t> cache_data;
+    std::ifstream cache_in(cache_path, std::ios::binary);
+    if (cache_in) {
+        cache_in.seekg(0, std::ios::end); size_t sz = cache_in.tellg(); cache_in.seekg(0);
+        cache_data.resize(sz);
+        cache_in.read(reinterpret_cast<char*>(cache_data.data()), sz);
+        timing_cache = config->createTimingCache(cache_data.data(), sz);
+        std::printf("Timing cache: loaded %zu bytes from %s\n", sz, cache_path.c_str());
+    } else {
+        timing_cache = config->createTimingCache(nullptr, 0);
+        std::printf("Timing cache: created fresh (will persist to %s)\n", cache_path.c_str());
+    }
+    config->setTimingCache(*timing_cache, true /*ignoreMismatch*/);
+
     // Build the graph.
     tt::NetworkBuilder nb(*network, weights, lc, bc);
     nb.build();
@@ -121,6 +139,16 @@ int main(int argc, char** argv) {
     bj_out << bj.dump(2) << "\n";
     bj_out.close();
     std::printf("build.json -> %s\n", build_json_path.c_str());
+
+    // Serialize the updated timing cache for deterministic rebuilds.
+    auto* cache_blob = timing_cache->serialize();
+    if (cache_blob) {
+        std::ofstream cache_out(cache_path, std::ios::binary);
+        cache_out.write(static_cast<const char*>(cache_blob->data()), cache_blob->size());
+        cache_out.close();
+        std::printf("Timing cache: saved %zu bytes -> %s\n", cache_blob->size(), cache_path.c_str());
+        delete cache_blob;
+    }
 
     delete serialized;
     return 0;

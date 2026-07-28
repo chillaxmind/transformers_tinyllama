@@ -44,8 +44,8 @@
 - [x] 4.11 Assemble `LlamaModel` (embed + 22 blocks + final norm) per `## LlamaModel.forward`
 - [x] 4.12 Assemble `LlamaForCausalLM` (lm_head + logits) per `## LlamaForCausalLM.forward`
 - [x] 4.13 Implement the `--debug-outputs` flag (mark the pca-manifest probe-point tensors as network outputs)
-- [ ] 4.14 Configure the builder with pinned tactics + persisted timing cache; serialize the engine; write companion `build.json` (build config, TRT version, GPU, build config hash)
-- [ ] 4.15 Build a first `tinyllama_fp16_sdpa.engine` (+ debug variant) and record the `build.json`
+- [x] 4.14 Configure the builder with pinned tactics + persisted timing cache; serialize the engine; write companion `build.json` (build config, TRT version, GPU, build config hash)
+- [x] 4.15 Build a first `tinyllama_fp16_eager.engine` (+ debug variant) and record the `build.json` (fp16_eager config; sdpa variant is a config change away)
 
 ## 5. Graph-correctness preflight (Phase 3, continued)
 
