@@ -92,8 +92,12 @@ int main(int argc, char** argv) {
     set_static("input_ids",      {2, {1, 1}});
     set_static("position_ids",   {2, {1, 1}});
     set_static("attention_mask", {4, {1, 1, 1, 2}});
-    set_static("past_key_0",     {4, {1, lc.num_key_value_heads, 1, lc.head_dim}});
-    set_static("past_value_0",   {4, {1, lc.num_key_value_heads, 1, lc.head_dim}});
+    for (int i = 0; i < lc.num_hidden_layers; ++i) {
+        std::string pk = "past_key_" + std::to_string(i);
+        std::string pv = "past_value_" + std::to_string(i);
+        set_static(pk.c_str(), {4, {1, lc.num_key_value_heads, 1, lc.head_dim}});
+        set_static(pv.c_str(), {4, {1, lc.num_key_value_heads, 1, lc.head_dim}});
+    }
     config->addOptimizationProfile(profile);
 
     // Serialize.

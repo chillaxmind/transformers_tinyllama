@@ -70,12 +70,11 @@ private:
                                         nvinfer1::ITensor* mask,
                                         nvinfer1::ITensor* past_key, nvinfer1::ITensor* past_value,
                                         nvinfer1::ITensor*& present_key, nvinfer1::ITensor*& present_value);
-    // 4.11/4.12 model + lm_head
+    // 4.11/4.12 model (22 blocks + final norm) + lm_head -> logits
+    // Declares per-layer past_key_i/past_value_i inputs internally and marks
+    // logits + all present_key_i/present_value_i as outputs.
     void addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::ITensor* position_ids,
-                            std::vector<nvinfer1::ITensor*>& present_keys,
-                            std::vector<nvinfer1::ITensor*>& present_values,
-                            std::vector<nvinfer1::ITensor*>& past_keys,
-                            std::vector<nvinfer1::ITensor*>& past_values);
+                            nvinfer1::ITensor* mask);
 
     // --- helpers ---
     nvinfer1::ITensor* addConstantFromWeights(const std::string& name,

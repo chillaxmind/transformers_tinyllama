@@ -463,11 +463,39 @@ nvinfer1::ITensor* NetworkBuilder::addDecoderLayer(nvinfer1::ITensor* hidden, in
 }
 
 void NetworkBuilder::addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::ITensor* position_ids,
-                                        std::vector<nvinfer1::ITensor*>& present_keys,
-                                        std::vector<nvinfer1::ITensor*>& present_values,
-                                        std::vector<nvinfer1::ITensor*>& past_keys,
-                                        std::vector<nvinfer1::ITensor*>& past_values) {
-    throw std::runtime_error("addModelAndLMHead not yet implemented (task 4.11/4.12)");
+                                        nvinfer1::ITensor* mask) {
+    // ## LlamaModel.forward + ## LlamaForCausalLM.forward:
+    //   embed -> [22 decoder layers] -> final norm -> lm_head -> logits
+    const nvinfer1::DataType dt = precision_to_trt(bc_.precision);
+    const int kv = lc_.num_key_value_heads, hd = lc_.head_dim;
+
+    auto* hidden = addEmbedding(input_ids);                     // [B,S,hidden]
+    nvinfer1::ITensor* cos = nullptr, * sin = nullptr;
+    addRotaryEmbedding(position_ids, cos, sin);                // [B,S,hd]
+
+    // Per-layer past_key_i / past_value_i inputs: [B, kv, past_len, hd].
+    for (int i = 0; i < lc_.num_hidden_layers; ++i) {
+        std::string pk = "past_key_" + std::to_string(i);
+        std::string pv = "past_value_" + std::to_string(i);
+        auto* past_k = net_.addInput(pk.c_str(), dt,
+                                      nvinfer1::Dims{4, {1, kv, 1, hd}});
+        auto* past_v = net_.addInput(pv.c_str(), dt,
+                                      nvinfer1::Dims{4, {1, kv, 1, hd}});
+        nvinfer1::ITensor* present_k = nullptr, * present_v = nullptr;
+        hidden = addDecoderLayer(hidden, i, cos, sin, mask, past_k, past_v,
+                                  present_k, present_v);
+        // Mark KV outputs.
+        present_k->setName(("present_key_" + std::to_string(i)).c_str());
+        net_.markOutput(*present_k);
+        present_v->setName(("present_value_" + std::to_string(i)).c_str());
+        net_.markOutput(*present_v);
+    }
+
+    // Final norm + lm_head.
+    hidden = addRMSNorm(hidden, "model.norm.weight");
+    auto* logits = addLinear(hidden, "lm_head.weight", lc_.vocab_size);  // [B,S,vocab]
+    logits->setName("logits");
+    net_.markOutput(*logits);
 }
 
 // ---- top-level build (task 4.1: wire inputs only) ----
@@ -475,37 +503,15 @@ void NetworkBuilder::addModelAndLMHead(nvinfer1::ITensor* input_ids, nvinfer1::I
 void NetworkBuilder::build() {
     nvinfer1::DataType dt = precision_to_trt(bc_.precision);
 
-    // Task 4.10: wire one decoder block end-to-end (static shapes for the
-    // first wiring test: B=1, S=1, past_len=1). Dynamic shapes land in 4.11.
-    // Inputs:
-    //   input_ids      [B, S]            int32
-    //   position_ids   [B, S]            int32
-    //   attention_mask [B, 1, S, S_kv]   additive (fp32), S_kv = past_len + S
-    //   past_key_0     [B, kv, past_len, hd]
-    //   past_value_0   [B, kv, past_len, hd]
+    // Task 4.11/4.12: full model (22 blocks + final norm + lm_head).
     auto* input_ids = net_.addInput("input_ids", nvinfer1::DataType::kINT32,
                                      nvinfer1::Dims{2, {1, 1}});
     auto* position_ids = net_.addInput("position_ids", nvinfer1::DataType::kINT32,
                                         nvinfer1::Dims{2, {1, 1}});
     auto* mask = net_.addInput("attention_mask", nvinfer1::DataType::kFLOAT,
                                 nvinfer1::Dims{4, {1, 1, 1, 2}});  // S=1, S_kv=2
-    auto* past_key_0 = net_.addInput("past_key_0", dt,
-                                      nvinfer1::Dims{4, {1, lc_.num_key_value_heads, 1, lc_.head_dim}});
-    auto* past_value_0 = net_.addInput("past_value_0", dt,
-                                        nvinfer1::Dims{4, {1, lc_.num_key_value_heads, 1, lc_.head_dim}});
-
-    // embedding + RoPE + one decoder block.
-    auto* hidden = addEmbedding(input_ids);                    // [B,S,hidden]
-    nvinfer1::ITensor* cos = nullptr, * sin = nullptr;
-    addRotaryEmbedding(position_ids, cos, sin);               // [B,S,hd]
-    nvinfer1::ITensor* pk0 = nullptr, * pv0 = nullptr;
-    hidden = addDecoderLayer(hidden, 0, cos, sin, mask,
-                              past_key_0, past_value_0, pk0, pv0);
-
-    hidden->setName("block0_out"); net_.markOutput(*hidden);
-    pk0->setName("present_key_0"); net_.markOutput(*pk0);
-    pv0->setName("present_value_0"); net_.markOutput(*pv0);
-    std::printf("NetworkBuilder.build: one decoder block (block0_out + kv outputs)\n");
+    addModelAndLMHead(input_ids, position_ids, mask);
+    std::printf("NetworkBuilder.build: full model (22 blocks + lm_head)\n");
 }
 
 }  // namespace tt
