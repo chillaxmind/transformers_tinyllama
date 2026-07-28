@@ -112,21 +112,16 @@ public:
         auto prompt_ids = tokenizer_->encode(text);
         prompt_ids.insert(prompt_ids.begin(), bos_token_);  // match HF add_special_tokens
         int n_prompt = static_cast<int>(prompt_ids.size());
-        // Pad to S=32. The forward pass computes logits at all 32 positions;
-        // we read the last real prompt position's logits for the greedy next
-        // token. For the determinism study, repeatability = same logits across
-        // runs (which implies same argmax = same generated token).
-        const int S = 32;
-        std::vector<int32_t> ids(S, 0);
+        // Prefill engine: S=64 (fixed), NO past. Pad prompt to S=64.
+        // Pure causal mask [1,1,S,S]: query i attends to KV 0..i.
+        const int S = 64;
+        std::vector<int32_t> ids(S, 0);  // pad with 0
         for (int i = 0; i < std::min(n_prompt, S); ++i) ids[i] = prompt_ids[i];
         std::vector<int32_t> pos(S);
         for (int i = 0; i < S; ++i) pos[i] = i;
-        // Causal mask [1,1,S,S_kv=33]: position 0 (placeholder past) masked;
-        // query i attends to KV positions 1..i+1 (causal over real tokens).
-        const int S_kv = S + 1;
-        std::vector<float> mask(S * S_kv, -100.0f);
+        std::vector<float> mask(S * S, -100.0f);
         for (int i = 0; i < S; ++i)
-            for (int j = 1; j <= i + 1 && j < S_kv; ++j) mask[i * S_kv + j] = 0.0f;
+            for (int j = 0; j <= i; ++j) mask[i * S + j] = 0.0f;
         run_forward(ids, pos, mask);
         int last = std::min(n_prompt, S) - 1;
         auto logits = read_logits_row(last);
@@ -179,12 +174,21 @@ private:
             if (mode == nvinfer1::TensorIOMode::kINPUT) input_names_.push_back(name);
             else if (mode == nvinfer1::TensorIOMode::kOUTPUT) output_names_.push_back(name);
         }
-        // Count layers from past_key_i inputs.
+        // Count layers from past_key_i inputs (decode) or present_key_i outputs (prefill).
         int max_layer = -1;
         for (const auto& name : input_names_) {
             if (name.rfind("past_key_", 0) == 0) {
                 int idx = std::stoi(name.substr(9));
                 max_layer = std::max(max_layer, idx);
+            }
+        }
+        if (max_layer < 0) {
+            // Prefill: count from present_key_i outputs.
+            for (const auto& name : output_names_) {
+                if (name.rfind("present_key_", 0) == 0) {
+                    int idx = std::stoi(name.substr(12));
+                    max_layer = std::max(max_layer, idx);
+                }
             }
         }
         cfg_.num_hidden_layers = max_layer + 1;
@@ -197,7 +201,7 @@ private:
     void run_forward(const std::vector<int32_t>& ids,
                      const std::vector<int32_t>& pos,
                      const std::vector<float>& mask) {
-        const int S = 32;
+        const int S = 64;  // must match the prefill engine's fixed S
         set_input_shapes_forward(S);
         device_buf_.clear();
         host_outputs_raw_.clear();
@@ -214,20 +218,7 @@ private:
         void* d_mask = alloc_dev("attention_mask", mask.size() * sizeof(float));
         cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice);
         context_->setTensorAddress("attention_mask", d_mask);
-        // past_key_i / past_value_i: [1, kv, 1, hd] zeros (placeholder).
-        int kv = cfg_.num_key_value_heads, hd = cfg_.head_dim;
-        size_t kv_bytes = 1 * kv * 1 * hd * sizeof(__half);
-        std::vector<uint8_t> kv_zeros(kv_bytes, 0);
-        for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
-            std::string pk = "past_key_" + std::to_string(i);
-            std::string pv = "past_value_" + std::to_string(i);
-            void* d_pk = alloc_dev(pk, kv_bytes);
-            void* d_pv = alloc_dev(pv, kv_bytes);
-            cudaMemcpy(d_pk, kv_zeros.data(), kv_bytes, cudaMemcpyHostToDevice);
-            cudaMemcpy(d_pv, kv_zeros.data(), kv_bytes, cudaMemcpyHostToDevice);
-            context_->setTensorAddress(pk.c_str(), d_pk);
-            context_->setTensorAddress(pv.c_str(), d_pv);
-        }
+        // No past_key/past_value (prefill engine is forward-only).
         // Allocate + bind outputs.
         for (const auto& name : output_names_) alloc_dev(name, output_nbytes(name));
         for (const auto& name : output_names_)
@@ -250,17 +241,10 @@ private:
     }
 
     void set_input_shapes_forward(int S) {
-        int S_kv = S + 1;
         context_->setInputShape("input_ids", nvinfer1::Dims{2, {1, S}});
         context_->setInputShape("position_ids", nvinfer1::Dims{2, {1, S}});
-        context_->setInputShape("attention_mask", nvinfer1::Dims{4, {1, 1, S, S_kv}});
-        int kv = cfg_.num_key_value_heads, hd = cfg_.head_dim;
-        for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
-            context_->setInputShape(("past_key_" + std::to_string(i)).c_str(),
-                                     nvinfer1::Dims{4, {1, kv, 1, hd}});
-            context_->setInputShape(("past_value_" + std::to_string(i)).c_str(),
-                                     nvinfer1::Dims{4, {1, kv, 1, hd}});
-        }
+        context_->setInputShape("attention_mask", nvinfer1::Dims{4, {1, 1, S, S}});
+        // Prefill engine has no past_key/past_value inputs.
     }
 
     std::vector<float> read_logits_row(int pos) {
@@ -283,15 +267,15 @@ private:
     }
 
     void run_prefill_capture(const std::vector<int>& prompt_ids) {
-        const int S = 32;
+        const int S = 64;
         std::vector<int32_t> ids(S, 0);
-        for (int i = 0; i < std::min(static_cast<int>(prompt_ids.size()), S); ++i) ids[i] = prompt_ids[i];
+        int n = std::min(static_cast<int>(prompt_ids.size()), S);
+        for (int i = 0; i < n; ++i) ids[i] = prompt_ids[i];
         std::vector<int32_t> pos(S);
         for (int i = 0; i < S; ++i) pos[i] = i;
-        const int S_kv = S + 1;
-        std::vector<float> mask(S * S_kv, -100.0f);
+        std::vector<float> mask(S * S, -100.0f);
         for (int i = 0; i < S; ++i)
-            for (int j = 1; j <= i + 1 && j < S_kv; ++j) mask[i * S_kv + j] = 0.0f;
+            for (int j = 0; j <= i; ++j) mask[i * S + j] = 0.0f;
         run_forward(ids, pos, mask);
     }
 
