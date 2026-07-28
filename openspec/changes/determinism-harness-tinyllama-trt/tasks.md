@@ -75,10 +75,10 @@
 
 ## 8. Matrix B + env.json (Phase 5)
 
-- [ ] 8.1 Implement Matrix B (per-layer drift vs HF reference) in `harness/matrix.py` (uses `intermediates` on the debug engine; computes per-layer max relative abs diff; identifies first divergence point)
-- [ ] 8.2 Implement `matrix_b.txt` reporting (per-layer diff table + first-divergence-point column)
-- [ ] 8.3 Finalize `env.json` (image hash, engine hash, build config hash, nvidia-smi, TRT/CUDA/Python/torch/transformers/sentencepiece versions, git sha, timestamp)
-- [ ] 8.4 Run the full study on the baseline config → produce `matrix_a.txt`, `matrix_b.txt`, `results.json`, `env.json`
+- [x] 8.1 Implement Matrix B (per-layer drift vs HF reference) in `harness/matrix.py` (uses `intermediates` on the debug engine; computes per-layer max relative abs diff; identifies first divergence point)
+- [x] 8.2 Implement `matrix_b.txt` reporting (per-layer diff table + first-divergence-point column)
+- [x] 8.3 Finalize `env.json` (image hash, engine hash, build config hash, nvidia-smi, TRT/CUDA/Python/torch/transformers/sentencepiece versions, git sha, timestamp)
+- [x] 8.4 Run the full study on the baseline config → produce `matrix_a.txt`, `matrix_b.txt`, `results.json`, `env.json`
 
 ## 9. Turn axes and record findings (Phase 6)
 

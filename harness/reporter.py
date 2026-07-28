@@ -122,8 +122,23 @@ def write_matrix_a(
     (report_dir / "matrix_a.txt").write_text("\n".join(lines) + "\n")
 
 
+def write_matrix_b(report_dir: Path, matrix_b: dict[str, list[dict]]) -> None:
+    """Write the per-layer drift matrix (Matrix B) to a text file."""
+    lines: list[str] = ["# Matrix B — per-layer drift vs HF reference\n"]
+    for prompt_label, rows in matrix_b.items():
+        lines.append(f"\n## {prompt_label}\n")
+        lines.append(f"{'layer':<35} {'max_rel_diff':<15} {'status':<10}")
+        lines.append("-" * 60)
+        for r in sorted(rows, key=lambda x: x["layer"]):
+            diff = r["max_rel_diff"]
+            status = "OK" if diff < 1e-3 else ("DIVERGED" if diff > 0.1 else "DRIFT")
+            lines.append(f"{r['layer']:<35} {diff:<15.2e} {status:<10}")
+    (report_dir / "matrix_b.txt").write_text("\n".join(lines) + "\n")
+
+
 def write_results_json(
-    report_dir: Path, matrix: dict[str, list[RepeatabilityRow]], env: dict
+    report_dir: Path, matrix: dict[str, list[RepeatabilityRow]], env: dict,
+    matrix_b: dict | None = None,
 ) -> None:
     results = {
         "env": env,
@@ -141,6 +156,8 @@ def write_results_json(
             for prompt_label, rows in matrix.items()
         },
     }
+    if matrix_b is not None:
+        results["matrix_b"] = matrix_b
     (report_dir / "results.json").write_text(json.dumps(results, indent=2))
 
 
